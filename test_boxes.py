@@ -345,5 +345,29 @@ class TestEquivalentsAndInvalid(Base):
         self.assertEqual([x["name"] for x in self.detail()["boxes"]], ["a"])
 
 
+
+class HeadlessModelsDirTest(unittest.TestCase):
+    """A box running Draw Things' standalone server names its own models folder and has no app."""
+    BASE = {"name": "server", "where": "ssh", "ssh_host": "u@h", "ssh_key": "k", "local_port": 7863, "remote_port": 7858}
+
+    def test_models_dir_lists_that_folder_and_skips_app_checks(self):
+        r = boxes.normalize(dict(self.BASE, models_dir="~/dt-models"))
+        self.assertEqual(boxes.validate(r), [])
+        c = boxes.commands(r)
+        self.assertEqual(c["models"][-1], "ls ~/dt-models")
+        self.assertIsNone(c["relaunch"])
+        self.assertIsNone(c["app_running"])
+
+    def test_no_models_dir_keeps_the_app_folder_and_relaunch(self):
+        c = boxes.commands(boxes.normalize(dict(self.BASE)))
+        self.assertIn("com.liuliu.draw-things", c["models"][-1])
+        self.assertIsNotNone(c["relaunch"])
+        self.assertIsNotNone(c["app_running"])
+
+    def test_bad_models_dir_refused(self):
+        for bad in ("/etc", "~/../x", "~/a;rm -rf", "models", "~/", 5):
+            errs = boxes.validate(boxes.normalize(dict(self.BASE, models_dir=bad)))
+            self.assertTrue(any("models_dir" in e for e in errs), bad)
+
 if __name__ == "__main__":
     unittest.main()

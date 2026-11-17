@@ -16,6 +16,8 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$")
 SSH_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MODEL_FILE_RE = re.compile(r"^[A-Za-z0-9._ +-]{1,200}$")
+# a model_map KEY may also be an engine model id like "org/model" (e.g. an mlx-serve id mapped onto a ComfyUI GGUF)
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._ +-]{1,100}(/[A-Za-z0-9._ +-]{1,100})?$")
 
 KINDS = ("image", "video")
 WHERES = ("local", "ssh")
@@ -35,7 +37,8 @@ LINUX_ON_AC_SH = 'for d in /sys/class/power_supply/*; do [ "$(cat "$d/type")" = 
 LINUX_ON_AC = ["sh", "-c", LINUX_ON_AC_SH]
 
 FIELDS = ("name", "where", "ssh_host", "ssh_key", "remote_port", "local_port", "api_port", "engine", "app", "os",
-          "abilities", "laptop", "model_map", "pools", "speed_rank", "note")
+          "abilities", "laptop", "model_map", "pools", "speed_rank", "note", "machine", "models_dir")
+MODELS_DIR_RE = re.compile(r"^~/[A-Za-z0-9._/-]{1,200}$")
 NOTE_MAX = 60      # a free label shown under the box name, e.g. "Forge · RTX 4090"
 
 
@@ -55,6 +58,8 @@ def normalize(rec):
     r.setdefault("model_map", {})
     r.setdefault("speed_rank", 100)
     r.setdefault("note", "")
+    r.setdefault("models_dir", "")       # headless Draw Things server (gRPCServerCLI): its models folder, ~/...
+    r.setdefault("machine", "")          # boxes naming the same machine run ONE job at a time between them
     if "pools" not in r:
         abil = r["abilities"] if isinstance(r["abilities"], list) else []
         r["pools"] = dict((k, k in abil) for k in KINDS)
@@ -96,6 +101,12 @@ def validate(rec, engines=("a1111",), cleared=None):
     note = rec.get("note", "")
     if not isinstance(note, str) or len(note) > NOTE_MAX or any(ord(c) < 32 or ord(c) == 127 for c in note):
         errs.append("note must be text of at most %d characters, one line" % NOTE_MAX)
+    machine = rec.get("machine", "")
+    if not isinstance(machine, str) or (machine and not NAME_RE.match(machine)):
+        errs.append("machine must be empty or 1-32 letters, digits, _ or -")
+    md = rec.get("models_dir", "")
+    if not isinstance(md, str) or (md and (not MODELS_DIR_RE.match(md) or ".." in md.split("/"))):
+        errs.append("models_dir must be empty or a folder under ~/ (letters, digits, . _ - /)")
     name = rec.get("name")
     if not isinstance(name, str) or not NAME_RE.match(name):
         errs.append("name must be 1-32 letters, digits, _ or -")
@@ -135,8 +146,8 @@ def validate(rec, engines=("a1111",), cleared=None):
     if not isinstance(rec.get("laptop"), bool):
         errs.append("laptop must be true or false")
     mm = rec.get("model_map")
-    if not isinstance(mm, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not MODEL_FILE_RE.match(k)
-                                       or not MODEL_FILE_RE.match(v) for k, v in mm.items()):
+    if not isinstance(mm, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not MODEL_ID_RE.match(k)
+                                       or ".." in k.split("/") or not MODEL_FILE_RE.match(v) for k, v in mm.items()):
         errs.append("model_map must map model file names to model file names")
     elif cleared is not None:
         for k, v in sorted(mm.items()):
@@ -182,6 +193,9 @@ def commands(rec, dt_models_dir=DT_MODELS_DIR):
     rec must have passed validate(). Remote command strings are made only of fixed words and
     shlex.quote()d values; the ssh host is its own argv element after "--"."""
     dt = rec["app"] == "drawthings"
+    headless = bool(rec.get("models_dir"))   # standalone server under launchd: no app to check or relaunch
+    if headless:
+        dt_models_dir = rec["models_dir"]
     out = {"tunnel": None, "models": None, "relaunch": None, "on_ac": None, "app_running": None}
     if rec["where"] == "ssh":
         out["tunnel"] = (["ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
@@ -191,8 +205,9 @@ def commands(rec, dt_models_dir=DT_MODELS_DIR):
         rel = dt_models_dir[2:] if dt_models_dir.startswith("~/") else None
         remote_ls = ("ls ~/" + shlex.quote(rel)) if rel is not None else ("ls " + shlex.quote(dt_models_dir))
         out["models"] = _on_box(rec, ["ls", os.path.expanduser(dt_models_dir)], remote_ls)
-        out["relaunch"] = _on_box(rec, ["open", "-g", "-a", DT_APP], "open -g -a " + shlex.quote(DT_APP))
-        out["app_running"] = _on_box(rec, ["pgrep", "-x", DT_PROCESS], "pgrep -x " + shlex.quote(DT_PROCESS))
+        if not headless:
+            out["relaunch"] = _on_box(rec, ["open", "-g", "-a", DT_APP], "open -g -a " + shlex.quote(DT_APP))
+            out["app_running"] = _on_box(rec, ["pgrep", "-x", DT_PROCESS], "pgrep -x " + shlex.quote(DT_PROCESS))
     if rec["laptop"]:
         if rec["os"] == "macos":
             local, remote = MAC_ON_AC, " ".join(MAC_ON_AC)

@@ -39,7 +39,8 @@ def read_config(buf):
                 guidance_scale=get(5, NT.Float32Flags, 0.0), strength=get(6, NT.Float32Flags, 0.0),
                 model=t.String(o + t.Pos).decode() if o else None, sampler=get(8, NT.Int8Flags, 0),
                 batch_count=get(9, NT.Uint32Flags, 1), batch_size=get(10, NT.Uint32Flags, 1),
-                shift=get(49, NT.Float32Flags, 1.0),
+                shift=get(49, NT.Float32Flags, 1.0), mask_blur=get(21, NT.Float32Flags, 0.0),
+                fps_id=get(42, NT.Uint32Flags, 5), num_frames=get(46, NT.Uint32Flags, 14),
                 resolution_dependent_shift=bool(get(71, NT.BoolFlags, True)))
 
 
@@ -146,9 +147,9 @@ class TestTranslate(unittest.TestCase):
         self.assertIn("sampler", p["defaults_used"])
 
     def test_unknown_fields_go_to_ignored(self):
-        p = bridge.translate("img2img", body(init_images=[b64png()], mask="xx", restore_faces=True,
+        p = bridge.translate("img2img", body(init_images=[b64png()], mask=b64png(), restore_faces=True,
                                              override_settings={}, sampler="DDIM", sampler_name="PLMS"))
-        self.assertEqual(p["ignored"], ["mask", "override_settings", "restore_faces", "sampler_name"])
+        self.assertEqual(p["ignored"], ["override_settings", "restore_faces", "sampler_name"])
         self.assertNotIn("init_images", p["parameters"])
         self.assertNotIn("mask", p["parameters"])
         self.assertIn("restore_faces", p["parameters"])
@@ -265,6 +266,15 @@ class TestStall(unittest.TestCase):
         self.assertTrue(stub.call.canceled.is_set())
         self.assertLess(time.monotonic() - t0, 5)
 
+    def test_video_gets_the_longer_silence_window(self):
+        stub = StallStub()
+        t0 = time.monotonic()
+        st, rep, _ = mk(stub, stall_s=0.2, video_stall_s=1.2).generate("txt2img", body(num_frames=9))
+        took = time.monotonic() - t0
+        self.assertEqual(st, 503, rep)
+        self.assertIn("1.2s", rep["error"])
+        self.assertGreater(took, 1.0)  # an image would have been cut at 0.2 s
+
     def test_steady_stream_is_not_cancelled(self):
         st, rep, _ = mk(FakeStub(), stall_s=0.4).generate("txt2img", body())
         self.assertEqual(st, 200, rep)
@@ -310,6 +320,52 @@ class TestBridge(unittest.TestCase):
         self.assertEqual([t.weight for t in req.hints[0].tensors], [1.0, 1.0])
         self.assertEqual(json.loads(rep["info"])["moodboard_images"], 2)
         self.assertNotIn("init_images", rep["parameters"])
+
+    def test_img2img_mask_reaches_draw_things_as_keep_and_repaint_bytes(self):
+        stub = FakeStub()
+        m = Image.new("L", (64, 64), 0)
+        m.paste(255, (0, 0, 32, 64))  # left half white = repaint
+        buf = io.BytesIO()
+        m.save(buf, format="PNG")
+        mb64 = base64.b64encode(buf.getvalue()).decode()
+        st, rep, _ = mk(stub).generate("img2img", body(width=64, height=64, init_images=[b64png(size=(64, 64))],
+                                                       mask=mb64, mask_blur=4, strength=1.0))
+        self.assertEqual(st, 200, rep)
+        req = stub.requests[0]
+        self.assertTrue(req.HasField("mask"))
+        raw = req.mask
+        hdr = np.frombuffer(raw[:68], "<u4")
+        self.assertEqual((hdr[2], hdr[3], hdr[5], hdr[6]), (bridge.CCV_TENSOR_FORMAT_NCHW, bridge.CCV_8U, 64, 64))
+        arr = np.frombuffer(raw[68:], np.uint8).reshape(64, 64)
+        self.assertTrue((arr[:, :32] == 2).all() and (arr[:, 32:] == 3).all())
+        self.assertAlmostEqual(read_config(req.configuration)["mask_blur"], 4.0)
+        self.assertTrue(json.loads(rep["info"])["mask"])
+        self.assertNotIn("mask", rep["parameters"])
+
+    def test_mask_invert_resize_and_txt2img_ignore(self):
+        m = Image.new("L", (32, 32), 255)
+        buf = io.BytesIO()
+        m.save(buf, format="PNG")
+        mb64 = base64.b64encode(buf.getvalue()).decode()
+        p = bridge.translate("img2img", body(width=64, height=64, init_images=[b64png()], mask=mb64,
+                                             inpainting_mask_invert=1))
+        self.assertEqual(p["mask"].shape, (64, 64))
+        self.assertTrue((p["mask"] == 3).all())  # all white, inverted -> all kept
+        self.assertTrue(any("no white" in n for n in p["notes"]))
+        p = bridge.translate("txt2img", body(mask=mb64, mask_blur=2))
+        self.assertIsNone(p["mask"])
+        self.assertIn("mask", p["ignored"])
+        self.assertIn("mask_blur", p["ignored"])
+
+    def test_video_frames_and_fps_slots(self):
+        p = bridge.translate("txt2img", body(num_frames=81, fps=24))
+        cfg = read_config(bridge.build_config(p))
+        self.assertEqual((cfg["num_frames"], cfg["fps_id"]), (81, 24))
+        self.assertEqual(p["n_expected"], 81)
+        cfg = read_config(bridge.build_config(bridge.translate("txt2img", body())))
+        self.assertEqual((cfg["num_frames"], cfg["fps_id"]), (14, 5))  # fbs defaults, not written
+        with self.assertRaises(bridge.BadRequest):
+            bridge.translate("txt2img", body(num_frames=500))
 
     def test_txt2img_has_no_image_or_hints(self):
         stub = FakeStub()

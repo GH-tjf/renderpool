@@ -36,6 +36,7 @@ def tiny_png():
 
 
 PNG_B64 = base64.b64encode(tiny_png()).decode()
+FRAME16_B64 = base64.b64encode(renderpool.png_rgb(b"\x40\x80\xc0" * 256, 16, 16)).decode()   # a frame ffmpeg can encode
 TEST_MODELS = ("m1.ckpt", "m2.ckpt", "k_q6p.ckpt", "flux_2_klein_4b_q6p.ckpt")
 EQUIV = {"k_q6p.ckpt": ["x.gguf", "k_q8p.ckpt"], "m2.ckpt": ["x.gguf"]}   # files a model_map may name
 TEST_CLEARED = [dict({"file": m, "kind": "image", "label": m, "license": "MIT (test fixture)"},
@@ -164,6 +165,8 @@ class FakeDT(object):
                     self.end_headers()
                     self.wfile.write(fake.fail[1])
                     return None
+                if getattr(fake, "reply", None) is not None:      # a whole reply (e.g. an mlx-serve raw clip)
+                    return self._send(200, json.dumps(fake.reply).encode())
                 self._send(200, json.dumps({"images": [PNG_B64] if fake.images is None else fake.images}).encode())
 
         class Quiet(ThreadingHTTPServer):
@@ -350,7 +353,7 @@ class TestQueue(Base):
     def test_liveness_get_root(self):
         f = self.fake()
         self.broker([{"name": "a", "url": f.url}])
-        # exactly what l0-image-edit.py dt_up() does
+        # exactly what a client liveness probe does
         r = urllib.request.urlopen(self.base + "/", timeout=5)
         self.assertEqual(r.status, 200)
         d = json.loads(r.read())
@@ -911,6 +914,12 @@ class TestQueue(Base):
         self.assertEqual(self.post_full("b", headers={"X-RenderPool-Group": "job"})[2]["X-RenderPool-Backend"], "fast")
         self.join(h)
 
+    def test_keep_copies_star_keeps_every_source(self):
+        f = self.fake(0.02)
+        self.broker([{"name": "a", "url": f.url}], keep_copies_for=["*"])
+        self.post("any sender", headers={"X-RenderPool-Source": "storyapp", "X-RenderPool-Label": "star"})
+        self.assertTrue(self.item("star")["full"])
+
     def test_fix7_copies_only_for_kept_sources_and_label_not_prompt(self):
         f = self.fake(0.02)
         self.broker([{"name": "a", "url": f.url}])
@@ -920,8 +929,10 @@ class TestQueue(Base):
         self.assertTrue(app["thumb"])                      # every picture gets a History thumbnail ...
         self.assertIsNone(app["full"])                     # ... but a full copy only for kept sources
         self.assertTrue(mine["full"])
-        full = [n for n in os.listdir(os.path.join(self.tmp, "outputs")) if "-thumb" not in n]
-        self.assertEqual(full, [mine["full"].rsplit("/", 1)[1]])
+        full = [n for n in os.listdir(os.path.join(self.tmp, "outputs")) if "-thumb" not in n and n != "mine"]
+        self.assertEqual(full, [])                         # the app's picture: no full copy
+        mine_dir = [n for n in os.listdir(os.path.join(self.tmp, "outputs", "mine")) if "-thumb" not in n]
+        self.assertEqual(mine_dir, [mine["full"].rsplit("/", 1)[1]])   # source "me": kept forever, in mine/
         self.assertEqual(app["prompt"], "")                # no scene text in the API or GUI
         self.assertEqual(mine["prompt"], "")               # every API job hides its prompt
         with urllib.request.urlopen(self.base + "/renderpool/api/state", timeout=5) as r:
@@ -1368,14 +1379,14 @@ class TestQueue(Base):
 
     def test_allow_lan_opens_private_lan_only(self):
         base = {"cleared_models": TEST_CLEARED, "default_model": "m1.ckpt"}
-        for ip in ("10.7.4.64", "192.168.1.20", "172.16.0.5"):
+        for ip in ("10.0.4.64", "192.168.1.20", "172.16.0.5"):
             cfg = renderpool.load_config(None, dict(base, allow_lan=True, listen=["127.0.0.1", ip]))
             self.assertIn(ip, cfg["listen"])
         for ip in ("0.0.0.0", "::", "8.8.8.8", "169.254.1.1", "fd00::1"):   # still never every address / public / link-local
             with self.assertRaises(SystemExit):
                 renderpool.load_config(None, dict(base, allow_lan=True, listen=[ip]))
         with self.assertRaises(SystemExit):                                  # anything but literal true keeps it shut
-            renderpool.load_config(None, dict(base, allow_lan="yes", listen=["10.7.4.64"]))
+            renderpool.load_config(None, dict(base, allow_lan="yes", listen=["10.0.4.64"]))
 
     def test_origin_tailnet_ip_allowed_evil_refused(self):
         f = self.fake()
@@ -1488,7 +1499,7 @@ class TestQueue(Base):
             detail = json.loads(r.read())
         a = [b for b in detail["boxes"] if b["name"] == "a"][0]
         self.assertIn({"file": "v1.ckpt", "cleared": True, "mapped_to": None, "role": "cleared"}, a["models_held"])
-        self.assertEqual(detail["engines"], ["a1111"])
+        self.assertEqual(detail["engines"], ["a1111", "comfyui", "mlxserve"])
 
     def test_box_models_not_cleared_flagged(self):
         f = self.fake()
@@ -1579,7 +1590,7 @@ class TestQueue(Base):
     def test_empty_model_bearing_keys_pass_like_real_callers_send(self):
         f = self.fake(0.01)
         self.broker([{"name": "a", "url": f.url}])
-        # exactly the extras scripts/l0-image.sh sends today
+        # exactly the extras real A1111 clients send
         st, _ = self.post("storyapp", extra={"loras": [], "upscaler": None, "hires_fix": False, "refiner_model": "",
                                         "controls": [], "face_restoration": None})
         self.assertEqual(st, 200)
@@ -1617,8 +1628,13 @@ class TestHistory(Base):
             return e.code, e.headers.get("Content-Type"), e.read()
 
     def outputs(self):
+        """Every stored file, kept-forever ones as mine/<name>; empty folders are not listed."""
         d = os.path.join(self.tmp, "outputs")
-        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+        out = []
+        for root, dirs, files in os.walk(d):
+            rel = os.path.relpath(root, d)
+            out += [f if rel == "." else rel + "/" + f for f in files]
+        return sorted(out)
 
     def video_box(self, f, **kw):
         d = {"name": "v", "url": f.url, "abilities": ["image", "video"], "pools": {"image": True, "video": True}}
@@ -1702,9 +1718,9 @@ class TestHistory(Base):
 
     def test_autoclear_deletes_only_finished_jobs_older_than_keep_days(self):
         f = self.fake(0.01)
-        b = self.broker([{"name": "a", "url": f.url}], history_keep_days=7)
-        self.ctl("submit", prompt="old", label="old")
-        self.ctl("submit", prompt="new", label="new")
+        b = self.broker([{"name": "a", "url": f.url}], history_keep_days=7, keep_copies_for=["*"])
+        self.post("old", headers={"X-RenderPool-Label": "old"})
+        self.post("new", headers={"X-RenderPool-Label": "new"})
         self.wait_until(lambda: self.item("new")["state"] == "done" and self.item("old")["state"] == "done", what="done")
         old = self.item("old")
         self.ctl("pause")
@@ -1720,6 +1736,89 @@ class TestHistory(Base):
         for url in (old["thumb"], old["full"]):
             self.assertNotIn(url.rsplit("/", 1)[1], names)
         self.assertEqual(len(names), 2)                          # "new": copy + thumbnail
+
+    # ---------------------------------------------------------------- kept-forever form pictures
+
+    def test_form_pictures_live_in_mine_serve_and_survive_autoclear(self):
+        f = self.fake(0.01)
+        b = self.broker([{"name": "a", "url": f.url}], history_keep_days=7, keep_copies_for=["*"])
+        self.ctl("submit", prompt="mine", label="mine")
+        self.post("api", headers={"X-RenderPool-Label": "api"})
+        self.wait_until(lambda: self.item("mine")["state"] == "done" and self.item("api")["state"] == "done", what="done")
+        mine = self.item("mine")
+        self.assertTrue(mine["full"].startswith("/renderpool/img/mine/") and mine["thumb"].startswith("/renderpool/img/mine/"))
+        self.assertEqual(self.get(mine["full"])[:2], (200, "image/png"))
+        self.assertFalse(self.item("api")["full"].startswith("/renderpool/img/mine/"))
+        b.db.execute("UPDATE items SET finished=?", (time.time() - 30 * 86400,))
+        b.autoclear()
+        self.assertEqual([i["label"] for i in self.state()["history"]], ["mine"])
+        self.assertEqual(len(self.outputs()), 2)
+        self.assertTrue(all(n.startswith("mine/") for n in self.outputs()))
+
+    def test_clear_history_scopes_mine_others_all_and_bad_scope(self):
+        f = self.fake(0.01)
+        self.broker([{"name": "a", "url": f.url}], keep_copies_for=["*"])
+        def make():
+            self.ctl("submit", prompt="m", label="m")
+            self.post("o", headers={"X-RenderPool-Label": "o"})
+            self.wait_until(lambda: self.item("m") and self.item("o") and self.item("m")["state"] == "done"
+                            and self.item("o")["state"] == "done", what="done")
+        make()
+        self.assertEqual(self.ctl("clear-history", scope="others")[1]["deleted"], 1)
+        self.assertEqual([i["label"] for i in self.state()["history"]], ["m"])
+        self.assertTrue(self.outputs() and all(n.startswith("mine/") for n in self.outputs()))
+        self.assertEqual(self.ctl("clear-history", scope="mine")[1]["deleted"], 1)
+        self.assertEqual((self.state()["history"], self.outputs()), ([], []))
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "outputs", "mine")))   # the folder itself stays
+        make()
+        self.assertEqual(self.ctl("clear-history")[1]["deleted"], 2)                  # no scope = all, as before
+        self.assertEqual(self.ctl("clear-history", scope="nope")[0], 400)
+
+    def test_remove_output_never_deletes_the_mine_folder_itself(self):
+        f = self.fake(0.01)
+        b = self.broker([{"name": "a", "url": f.url}])
+        d = os.path.join(self.tmp, "outputs", "mine")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "keep.png"), "wb") as fh:
+            fh.write(tiny_png())
+        for name in ("mine", "mine/", "mine/../x.png"):
+            b._remove_output(name)
+        self.assertEqual(os.listdir(d), ["keep.png"])
+        b._remove_output("mine/keep.png")
+        self.assertEqual(os.listdir(d), [])
+
+    def test_gallery_api_filters_and_page(self):
+        f = self.fake(0.01)
+        self.broker([{"name": "a", "url": f.url}], keep_copies_for=["*"])
+        self.ctl("submit", prompt="secret words", label="m")
+        self.post("api words", headers={"X-RenderPool-Label": "o", "X-RenderPool-Group": "proj1"})
+        self.wait_until(lambda: self.item("m") and self.item("o") and self.item("m")["state"] == "done"
+                        and self.item("o")["state"] == "done", what="done")
+        def g(q=""):
+            st, ct, body = self.get("/renderpool/api/gallery" + q)
+            self.assertEqual(st, 200)
+            return json.loads(body)
+        allj = g()
+        self.assertEqual(len(allj["items"]), 2)
+        self.assertNotIn("secret words", json.dumps(allj))
+        self.assertEqual([i["mine"] for i in g("?scope=mine")["items"]], [True])
+        self.assertEqual([i["mine"] for i in g("?scope=others")["items"]], [False])
+        self.assertEqual(len(g("?group=proj1")["items"]), 1)
+        self.assertIn("proj1", allj["groups"])
+        self.assertEqual(self.get("/renderpool/api/gallery?scope=bad")[0], 400)
+        st, ct, page = self.get("/renderpool/gallery")
+        self.assertEqual(st, 200)
+        self.assertIn(b"api/gallery", page)
+        main = self.get("/renderpool/")[2].decode()
+        for want in ("gallery", "clearScope"):
+            self.assertIn(want, main)
+        # the Gallery is a tab of RenderPool: same header (brand, the four tabs, status, Pause all, theme), no "back" link
+        for want in (b'class="brand">RenderPool', b'id="tab-pools"', b'id="tab-boxes"', b'id="tab-settings"',
+                     b'id="tab-gallery" role="tab" aria-selected="true"', b'id="pauseAll"', b'id="theme"', b'id="gstate"'):
+            self.assertIn(want, page)
+        self.assertNotIn(b"back to RenderPool", page)
+        self.assertIn('id="tab-gallery"', main)
+        self.assertNotIn('href="/renderpool/gallery" target="_blank"', main)
 
     def test_autoclear_runs_on_start_and_zero_keeps_everything(self):
         f = self.fake(0.01)
@@ -1789,6 +1888,67 @@ class TestHistory(Base):
             with self.assertRaises(SystemExit, msg=repr(bad)):
                 renderpool.load_config(None, {"cleared_models": self.cleared_fixed(bad), "default_model": "m1.ckpt"})
 
+    # ---------------------------------------------------------------- box order + rename
+
+    def boxnames(self):
+        with urllib.request.urlopen(self.base + "/renderpool/api/boxes", timeout=5) as r:
+            return [b["name"] for b in json.loads(r.read())["boxes"]]
+
+    def test_box_order_is_saved_and_survives_restart(self):
+        f1, f2, f3 = self.fake(), self.fake(), self.fake()
+        b = self.broker([{"name": "a", "url": f1.url}, {"name": "b", "url": f2.url}, {"name": "c", "url": f3.url}])
+        self.assertEqual(self.ctl("box-order", names=["c", "a", "b"])[0], 200)
+        self.assertEqual(self.boxnames(), ["c", "a", "b"])
+        self.assertEqual([x["name"] for x in self.state()["boxes"]], ["c", "a", "b"])     # the Pools view follows
+        for bad in (["a", "b"], ["a", "b", "c", "c"], ["a", "b", "z"], "abc", [1, 2, 3]):
+            self.assertEqual(self.ctl("box-order", names=bad)[0], 400, bad)
+        self.assertEqual(self.boxnames(), ["c", "a", "b"])
+        b.stop()
+        self.brokers.remove(b)
+        cfg = dict(b.cfg)
+        cfg["port"] = 0
+        b2 = renderpool.Broker(cfg, box_cmd=self.sh, spawn=self.spawn).start()
+        self.brokers.append(b2)
+        self.assertEqual([x.name for x in b2.boxes], ["c", "a", "b"])
+
+    def test_box_rename_moves_queued_pins_and_keeps_settings(self):
+        f1, f2 = self.fake(), self.fake()
+        self.broker([{"name": "a", "url": f1.url}, {"name": "b", "url": f2.url, "note": "keep me"}])
+        h = self.enqueue_paused(["p1"], headers={"X-RenderPool-Backend": "b"})
+        st, j = self.ctl("box-rename", name="b", new_name="b2")
+        self.assertEqual((st, j.get("was")), (200, "b"))
+        self.assertEqual(self.boxnames(), ["a", "b2"])
+        self.assertEqual(self.item("p1")["pin"], "b2")
+        with urllib.request.urlopen(self.base + "/renderpool/api/boxes", timeout=5) as r:
+            self.assertEqual([x["note"] for x in json.loads(r.read())["boxes"] if x["name"] == "b2"], ["keep me"])
+        self.ctl("resume")
+        h["p1"]["thread"].join(10)
+        self.assertEqual(h["p1"]["result"][0], 200)
+        self.assertEqual(self.item("p1")["backend"], "b2")                      # ran on the renamed box
+
+    def test_box_rename_refuses_bad_taken_unknown_and_busy(self):
+        f1, f2 = self.fake(1.5), self.fake()
+        self.broker([{"name": "a", "url": f1.url}, {"name": "b", "url": f2.url}])
+        self.assertEqual(self.ctl("box-rename", name="a", new_name="b")[0], 400)          # taken
+        self.assertEqual(self.ctl("box-rename", name="a", new_name="bad name!")[0], 400)  # not a name
+        self.assertEqual(self.ctl("box-rename", name="a", new_name="")[0], 400)
+        self.assertEqual(self.ctl("box-rename", name="zz", new_name="y")[0], 404)
+        self.assertEqual(self.ctl("box-rename", name="a", new_name="a"), (200, {"ok": True, "box": "a"}))
+        h = self.post_bg("slow", headers={"X-RenderPool-Backend": "a", "X-RenderPool-Label": "slow"})
+        self.wait_until(lambda: self.state()["running"], what="running")
+        self.assertEqual(self.ctl("box-rename", name="a", new_name="a2")[0], 409)
+        h["thread"].join(10)
+        self.assertEqual(self.ctl("box-rename", name="a", new_name="a2")[0], 200)
+        self.assertEqual(self.boxnames(), ["a2", "b"])
+
+    def test_boxes_page_has_order_rename_and_color_key(self):
+        self.broker([{"name": "a", "url": self.fake().url}])
+        st, ct, page = self.get("/renderpool/")
+        self.assertEqual(st, 200)
+        for want in (b"box-order", b"box-rename", b'draggable="true"', b"TEST only, runs from this page", b"mlx-serve"):
+            self.assertIn(want, page)
+        self.assertNotIn(b"f.name.readOnly = !!b", page)
+
     # ---------------------------------------------------------------- video
 
     def test_video_job_passes_through_and_gets_first_frame_thumbnail(self):
@@ -1807,22 +1967,130 @@ class TestHistory(Base):
         self.assertTrue(it["thumb"])
         self.assertIsNone(it["full"])                             # API source: no frames kept
 
-    def test_video_page_job_keeps_frames_folder_and_clear_removes_it(self):
+    def test_gallery_kind_filter_finds_videos_past_the_picture_limit(self):
+        if not renderpool.find_ffmpeg():
+            self.skipTest("no ffmpeg on this machine")
         f = self.fake(0.01)
-        f.images = [PNG_B64] * 3
+        self.broker([self.video_box(f, models=list(TEST_MODELS) + ["v1.ckpt"])])
+        f.images = [FRAME16_B64] * 3
+        self.ctl("submit", prompt="clip", model="v1.ckpt", label="clip")
+        self.wait_until(lambda: self.item("clip")["state"] == "done", what="done")
+        f.images = None
+        for i in range(3):
+            self.ctl("submit", prompt="p%d" % i, label="p%d" % i)
+            self.wait_until(lambda: self.item("p%d" % i)["state"] == "done", what="done")
+        g = lambda q: json.loads(self.get("/renderpool/api/gallery?" + q)[2])["items"]
+        self.assertFalse(any(x["video"] for x in g("scope=all&limit=3")))           # newest 3: pictures only
+        vids = g("scope=all&limit=3&kind=video")
+        self.assertEqual([x["id"] for x in vids], [self.item("clip")["id"]])
+        self.assertTrue(vids[0]["video"] and vids[0]["full"].endswith(".mp4"))
+        self.assertEqual(len(g("scope=all&kind=image")), 3)
+        self.assertEqual(self.get("/renderpool/api/gallery?kind=bogus")[0], 400)
+        st, ct, page = self.get("/renderpool/gallery")
+        self.assertIn(b'id="kind"', page)
+        st, ct, page = self.get("/renderpool/")
+        self.assertIn(b"video not kept", page)
+
+    def test_video_page_job_keeps_playable_mp4_and_clear_removes_it(self):
+        if not renderpool.find_ffmpeg():
+            self.skipTest("no ffmpeg on this machine")
+        f = self.fake(0.01)
+        f.images = [FRAME16_B64] * 3
         self.broker([self.video_box(f, models=list(TEST_MODELS) + ["v1.ckpt"])])
         self.ctl("submit", prompt="clip", model="v1.ckpt", num_frames=9, fps=500, label="clip")
         self.wait_until(lambda: self.item("clip")["state"] == "done", what="done")
         it = self.item("clip")
-        self.assertTrue(it["full"].endswith("-frames/f0001.png"))
-        self.assertEqual(self.get(it["full"])[:2], (200, "image/png"))
+        self.assertTrue(it["full"].endswith("-video/clip.mp4"))
+        self.assertTrue(it["thumb"] and not it["thumb"].endswith(".mp4"))
+        st, ctype, data = self.get(it["full"])
+        self.assertEqual((st, ctype, data[4:8]), (200, "video/mp4", b"ftyp"))
         folder = it["full"].split("/")[-2]
-        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "outputs", folder))),
-                         ["f0001.png", "f0002.png", "f0003.png"])
+        self.assertTrue(it["full"].startswith("/renderpool/img/mine/"))      # a form job: kept-forever folder
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "outputs", "mine", folder)), ["clip.mp4"])
+        self.assertEqual(it["frames"], 3)
         sent = f.calls[-1]["body"]
         self.assertEqual((sent["num_frames"], sent["fps"]), (9, 30))   # clamped to Draw Things' range
+        g = [x for x in json.loads(self.get("/renderpool/api/gallery")[2])["items"] if x["id"] == it["id"]][0]
+        self.assertTrue(g["video"] and g["full"] == it["full"] and not g["thumb"].endswith(".mp4"))
         self.ctl("clear-history")
         self.assertEqual(self.outputs(), [])
+
+    def test_video_without_ffmpeg_keeps_frames_instead(self):
+        f = self.fake(0.01)
+        f.images = [FRAME16_B64] * 3
+        self.broker([self.video_box(f, models=list(TEST_MODELS) + ["v1.ckpt"])])
+        real = renderpool.find_ffmpeg
+        renderpool.find_ffmpeg = lambda configured="": None
+        try:
+            self.ctl("submit", prompt="clip", model="v1.ckpt", label="clip")
+            self.wait_until(lambda: self.item("clip")["state"] == "done", what="done")
+        finally:
+            renderpool.find_ffmpeg = real
+        it = self.item("clip")
+        self.assertTrue(it["full"].endswith("-video/f0001.png"))
+        self.assertEqual(self.get(it["full"])[:2], (200, "image/png"))
+        folder = it["full"].split("/")[-2]
+        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "outputs", "mine", folder))),
+                         ["f0001.png", "f0002.png", "f0003.png"])
+
+    def test_mlx_raw_clip_with_sound_becomes_mp4_with_audio(self):
+        ff = renderpool.find_ffmpeg()
+        if not ff:
+            self.skipTest("no ffmpeg on this machine")
+        w, h, n = 32, 16, 6
+        raw = bytes((x * 7) % 256 for x in range(w * h * 3)) * n
+        pcm = b"\x00\x10\x00\xf0" * 16000                     # 0.5 s of 2-channel s16le at 32000 Hz
+        f = self.fake(0.01)
+        f.reply = {"created": 1, "frames": n, "width": w, "height": h, "fps": 12, "format": "rgb8",
+                   "data": base64.b64encode(raw).decode(), "audio_sample_rate": 32000, "audio_channels": 2,
+                   "audio_format": "pcm_s16le", "audio_data": base64.b64encode(pcm).decode()}
+        self.broker([self.video_box(f, models=list(TEST_MODELS) + ["v1.ckpt"])])
+        self.ctl("submit", prompt="clip", model="v1.ckpt", label="raw")
+        self.wait_until(lambda: self.item("raw")["state"] == "done", what="done")
+        it = self.item("raw")
+        self.assertEqual(it["frames"], n)                         # counted from the raw frames, not one picture
+        self.assertTrue(it["full"].endswith("-video/clip.mp4"))
+        path = os.path.join(self.tmp, "outputs", it["full"][len("/renderpool/img/"):])
+        probe = subprocess.run([os.path.join(os.path.dirname(ff), "ffprobe"), "-v", "error", "-show_entries",
+                                "stream=codec_type,codec_name,width,height", "-of", "csv=p=0", path],
+                               capture_output=True, text=True)
+        if probe.returncode == 0:      # ffprobe ships beside ffmpeg; without it, the file check above stands
+            self.assertIn("h264,video,32,16", probe.stdout)
+            self.assertIn("aac,audio", probe.stdout)
+        else:
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(8)[4:], b"ftyp")
+
+    def test_mp4_is_served_in_byte_ranges(self):
+        f = self.fake(0.01)
+        self.broker([{"name": "a", "url": f.url}])
+        d = os.path.join(self.tmp, "outputs", "x-video")
+        os.makedirs(d)
+        body = bytes(range(256)) * 4
+        with open(os.path.join(d, "clip.mp4"), "wb") as fh:
+            fh.write(body)
+
+        def rget(rng):
+            req = urllib.request.Request(self.base + "/renderpool/img/x-video/clip.mp4", headers={"Range": rng} if rng else {})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, r.headers.get("Content-Range"), r.headers.get("Accept-Ranges"), r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers.get("Content-Range"), e.headers.get("Accept-Ranges"), e.read()
+        self.assertEqual(rget(None), (200, None, "bytes", body))
+        self.assertEqual(rget("bytes=0-1"), (206, "bytes 0-1/1024", "bytes", body[:2]))
+        self.assertEqual(rget("bytes=1000-"), (206, "bytes 1000-1023/1024", "bytes", body[1000:]))
+        self.assertEqual(rget("bytes=-4"), (206, "bytes 1020-1023/1024", "bytes", body[-4:]))
+        self.assertEqual(rget("bytes=0-99999"), (206, "bytes 0-1023/1024", "bytes", body))
+        self.assertEqual(rget("bytes=2000-")[:2], (416, "bytes */1024"))
+        self.assertEqual(self.get("/renderpool/img/x-video/../x-video/clip.mp4")[0], 404)
+
+    def test_parse_range(self):
+        pr = renderpool.parse_range
+        self.assertEqual([pr(None, 10), pr("", 10), pr("bytes=-", 10), pr("items=0-1", 10)], [None] * 4)
+        self.assertEqual([pr("bytes=0-0", 10), pr("bytes=5-", 10), pr("bytes=-3", 10), pr("bytes=-30", 10)],
+                         [(0, 0), (5, 9), (7, 9), (0, 9)])
+        self.assertEqual([pr("bytes=10-", 10), pr("bytes=5-4", 10)], ["bad", "bad"])
 
     def test_video_without_pictures_gets_no_thumbnail(self):
         f = self.fake(0.01)
@@ -1923,13 +2191,31 @@ class TestTestTier(Base):
         self.assertEqual([m["file"] for m in self.state()["test_models"]], [self.QWEN, "secret_9b.ckpt"])
         self.assertEqual(self.state()["unknown_models"], [])
 
+    def test_licensed_family_clears_new_versions(self):
+        """A new download from a family you licensed is cleared, never shown as test only."""
+        f = self.fake(0.01)
+        b = self.broker([{"name": "a", "url": f.url, "abilities": ["image", "video"], "pools": {"image": True, "video": True},
+                          "models": ["m1.ckpt", "minimax_h3_ref2va_i8x.ckpt", "minimax_h3_vae_f16.ckpt",
+                                     self.QWEN]}],
+                        licensed_families={"minimax_h3_": "H3 licence granted"})
+        self.wait_until(lambda: "minimax_h3_ref2va_i8x.ckpt" in b.cleared, what="family cleared")
+        m = b.cleared["minimax_h3_ref2va_i8x.ckpt"]
+        self.assertEqual((m["kind"], m["license"]), ("video", "H3 licence granted"))
+        self.assertNotIn("minimax_h3_vae_f16.ckpt", b.cleared)            # a support file is never cleared
+        self.assertNotIn(self.QWEN, b.cleared)                             # outside the family: still a test
+        st = self.state()
+        self.assertEqual([t["file"] for t in st["test_models"]], [self.QWEN])
+        status, body = self.post("prod", model="minimax_h3_ref2va_i8x.ckpt", headers={"X-RenderPool-Source": "api"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(b.clear_licensed(["minimax_h3_ref2va_i8x.ckpt"]), [])   # idempotent
+
     def test_empty_test_sources_turns_the_tier_off(self):
         f, b = self.tier_broker(test_sources=[])
         self.assertEqual(self.ctl("submit", prompt="x", model=self.QWEN)[0], 422)
 
     def test_bad_test_config_refused(self):
         base = {"cleared_models": TEST_CLEARED, "default_model": "m1.ckpt"}
-        for bad in ({"test_sources": "me"}, {"test_kinds": {"a.ckpt": "audio"}}, {"test_notes": {"a": 1}}):
+        for bad in ({"test_sources": "me"}, {"test_kinds": {"a.ckpt": "audio"}}, {"test_notes": {"a": 1}}, {"licensed_families": {"a": ""}}, {"licensed_families": []}):
             with self.assertRaises(SystemExit, msg=repr(bad)):
                 renderpool.load_config(None, dict(base, **bad))
 
@@ -2030,6 +2316,109 @@ class TestSeatPriorityBump(Base):
             except urllib.error.HTTPError as e:
                 got = e.code
             self.assertEqual(got, want, path)
+
+
+class TestAsync(Base):
+    """"Prefer: respond-async" queues a job and answers at once; collect it at /renderpool/api/result/<id>."""
+
+    def get(self, path):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=5) as r:
+                return r.status, r.read(), r.headers
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), e.headers
+
+    def collect(self, url, until=10.0):
+        t0 = time.time()
+        while time.time() - t0 < until:
+            st, body, hd = self.get(url)
+            if st != 202:
+                return st, body, hd
+            time.sleep(0.05)
+        self.fail("still 202 after %ss" % until)
+
+    def test_async_answers_at_once_then_the_result_is_the_engine_reply(self):
+        f = self.fake(0.5)
+        self.broker([{"name": "a", "url": f.url}])
+        t0 = time.time()
+        st, body, hd = self.post_full("later", headers={"Prefer": "respond-async", "X-RenderPool-Key": "ka"})
+        self.assertLess(time.time() - t0, 0.4)                       # did not wait for the 0.5 s picture
+        self.assertEqual(st, 202)
+        d = json.loads(body)
+        self.assertEqual((d["state"], d["key"]), ("queued", "ka"))
+        self.assertEqual(hd["Location"], "/renderpool/api/result/%d" % d["item"])
+        self.assertEqual(hd["X-RenderPool-Item"], str(d["item"]))
+        st2, _, _ = self.get(hd["Location"])
+        self.assertEqual(st2, 202)                                    # still queued or running
+        st3, body3, hd3 = self.collect(hd["Location"])
+        self.assertEqual(st3, 200)
+        self.assertEqual(json.loads(body3)["images"], [PNG_B64])
+        self.assertEqual(hd3["X-RenderPool-Backend"], "a")
+        self.assertEqual(len(f.calls), 1)
+
+    def test_sync_callers_are_unchanged(self):
+        f = self.fake(0.05)
+        self.broker([{"name": "a", "url": f.url}])
+        st, body, hd = self.post_full("now")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["images"], [PNG_B64])
+
+    def test_same_key_is_the_same_item_never_a_second_run(self):
+        f = self.fake(0.3)
+        self.broker([{"name": "a", "url": f.url}])
+        h = {"Prefer": "respond-async", "X-RenderPool-Key": "kb"}
+        a = json.loads(self.post_full("dup", headers=h)[1])
+        b = json.loads(self.post_full("dup", headers=h)[1])           # while queued/running
+        self.assertEqual(a["item"], b["item"])
+        self.collect(a["result"])
+        c = self.post_full("dup", headers=h)                          # after it finished
+        self.assertEqual(c[0], 202)
+        self.assertEqual(json.loads(c[1])["item"], a["item"])
+        self.assertEqual(json.loads(c[1])["state"], "done")
+        st, body, _ = self.post_full("dup", headers={"X-RenderPool-Key": "kb"})   # a sync resend replays it
+        self.assertEqual(st, 200)
+        self.assertEqual(len(f.calls), 1)
+
+    def test_no_key_gets_one(self):
+        f = self.fake(0.02)
+        self.broker([{"name": "a", "url": f.url}])
+        st, body, hd = self.post_full("nokey", headers={"Prefer": "respond-async"})
+        d = json.loads(body)
+        self.assertEqual(st, 202)
+        self.assertTrue(d["key"].startswith("async-"))
+        self.assertEqual(hd["X-RenderPool-Key"], d["key"])
+        self.assertEqual(self.collect(d["result"])[0], 200)
+
+    def test_a_refused_job_is_refused_at_once(self):
+        f = self.fake(0.02)
+        self.broker([{"name": "a", "url": f.url}])
+        st, body, _ = self.post_full("bad", model="not-cleared.ckpt", headers={"Prefer": "respond-async"})
+        self.assertEqual(st, 422)
+
+    def test_reply_kept_for_async_keep_s_not_key_replay_s(self):
+        f = self.fake(0.02)
+        b = self.broker([{"name": "a", "url": f.url}], key_replay_s=0.2, async_keep_s=60)
+        d = json.loads(self.post_full("keep", headers={"Prefer": "respond-async"})[1])
+        self.collect(d["result"])
+        time.sleep(0.4)
+        b.purge_replies()
+        self.assertEqual(self.get(d["result"])[0], 200)               # past key_replay_s, inside async_keep_s
+
+    def test_restart_keeps_an_unstarted_job_and_never_reruns_a_running_one(self):
+        f = self.fake(0.02)
+        b = self.broker([{"name": "a", "url": f.url}])
+        self.ctl("pause")
+        q = json.loads(self.post_full("waiting", headers={"Prefer": "respond-async", "X-RenderPool-Label": "waiting"})[1])
+        r = json.loads(self.post_full("wasrunning", headers={"Prefer": "respond-async", "X-RenderPool-Label": "wasrunning"})[1])
+        with b.lock:
+            b.db.execute("UPDATE items SET state='running', started=? WHERE id=?", (time.time(), r["item"]))
+            b.recover()
+        self.assertEqual(self.item("waiting")["state"], "queued")
+        self.assertEqual(self.item("wasrunning")["state"], "abandoned")
+        self.ctl("resume")
+        self.assertEqual(self.collect(q["result"])[0], 200)
+        self.assertEqual(self.get(r["result"])[0], 410)
+        self.assertEqual(len(f.calls), 1)
 
 
 class TestLinuxBox(unittest.TestCase):

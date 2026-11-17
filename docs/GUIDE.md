@@ -71,7 +71,8 @@ same picture from the same seed.
 
 ## Adding a box
 
-On the page: **Boxes** tab, fill the form, **Add box**. Or seed boxes in `config.json` under
+On the page: **Engines** tab, fill the form, **Add engine**. (The page says *engine*; the code, API and
+this guide say *box*: one engine on one machine.) Or seed boxes in `config.json` under
 `backends`; that list is read only on the first start (empty state database). After that the
 database wins and the page is where boxes are changed.
 
@@ -83,12 +84,14 @@ database wins and the page is where boxes are changed.
 | `ssh_key` | a key file name inside `~/.ssh` (file name only). Optional. |
 | `remote_port` | the engine's port on the box (Draw Things, A1111, Forge, SD.Next: 7860 by default). |
 | `local_port` | unique per box. A local box's engine port; for an ssh box, the local end of the tunnel RenderPool keeps open (`ssh -N -L local_port:127.0.0.1:remote_port`). |
-| `engine` | a plug-in name (`a1111`). |
+| `engine` | a plug-in name: `a1111`, `comfyui` or `mlxserve` (the last two run video clips only, on `POST /v1/video/generations`). |
+| `machine` | optional. Boxes with the same machine name run one job at a time between them (e.g. Draw Things and ComfyUI on one GPU). |
+| `models_dir` | optional, a folder under `~/`. For Draw Things' headless gRPC server: its models folder is listed instead of the app's, and the app-running and relaunch checks are skipped. |
 | `app` | `drawthings` or `other` (any other A1111-style app). Draw Things boxes get the model folder listing, relaunch and needs-you checks; `other` boxes list their models with `GET /sdapi/v1/sd-models`. |
 | `os` | `macos`, `windows` or `linux` (picks the power check). |
 | `abilities` | `["image"]`, `["video"]` or both. A pool can only be checked for an ability the box has. |
 | `laptop` | `true`: out of the pool on battery. |
-| `model_map` | `{"cleared_file": "file_on_this_box"}` for a box that holds a different file for a cleared model (e.g. a GGUF for sd-server). The value must be in that cleared model's `equivalents`. |
+| `model_map` | `{"cleared_file": "file_on_this_box"}` for a box that holds a different file for a cleared model (e.g. a GGUF for sd-server). The key may also be an `"org/model"` id. The value must be in that cleared model's `equivalents`. |
 | `pools` | `{"image": bool, "video": bool}`: the checkboxes. |
 | `speed_rank` | expected seconds per picture before any history exists. |
 
@@ -117,18 +120,31 @@ Parameters.swift` (the ranges) and `Libraries/HTTPAPIServer/Sources/ServerModels
 in https://github.com/drawthingsai/draw-things-community. LTX models step in 8 frames, so use 8k+1 frames
 (9, 17, ... 121). A video job gets the `video` run timeout (default 3600 s).
 
+The `comfyui` and `mlxserve` engines take clips on `POST /v1/video/generations` instead (a picture job never
+goes to them, a clip job never goes to an A1111 box) and answer `{"format": "rgb24", "width", "height", "fps",
+"data": <base64 raw frames>}`, plus `audio_format`/`audio_data` when the clip has sound. `ref_images`,
+`ref_audios`, `moodboard_images` and `init_images` are counted, never stored in the queue. See the README's
+"Video engines" section for what each needs.
+
 ## History
 
 - Every successful job gets a thumbnail (`thumb_px`, default 256 px long side, made with macOS `sips`; elsewhere
   the picture itself is stored and the page scales it). A video's thumbnail is its first frame, with a "video"
   badge and its frame count; a video with no pictures shows a plain "video" tile.
-- A full copy is kept only for `keep_copies_for` sources; clicking such a thumbnail opens it. A kept video's
-  frames go in one folder, `outputs/<stamp>-<item>-frames/f0001.png ...`; the click opens the first frame.
+- A full copy is kept only for `keep_copies_for` sources (`"*"` = every source); clicking such a thumbnail opens
+  it. A kept video becomes a playable `outputs/<stamp>-<item>-video/clip.mp4` (with sound when the engine sent
+  any; served with HTTP Range so browsers can seek). Without `ffmpeg` (or the `ffmpeg` config path) the frames
+  are kept as `f0001.png ...` in that folder instead.
+- `keep_forever_for` sources (default `["me", "gui"]`, the page form) are stored in `outputs/mine/` and are
+  never autocleared.
+- **Gallery** (`/renderpool/gallery`, also a tab): every stored picture and video, newest first, filtered by
+  mine/API/everything, kind, seat and group. No prompts. Data: `GET /renderpool/api/gallery?scope=&kind=&seat=&group=&limit=`.
 - Prompts stay hidden as before (API jobs always, plus `hide_prompt_for`); the pictures themselves are shown.
-- **Clear history** (page button, with a confirm; API verb `clear-history`) deletes every finished job (done,
-  failed, canceled, abandoned, orphaned) and its thumbnail and copies. Queued and running jobs are never touched.
-- **Autoclear**: on start and every hour, finished jobs older than `history_keep_days` (default 7; 0 = keep)
-  are deleted the same way.
+- **Clear history** (page button, with a confirm; API verb `clear-history {"scope": "all"|"mine"|"others"}`)
+  deletes finished jobs (done, failed, canceled, abandoned, orphaned) and their thumbnails and copies: `mine` =
+  the `keep_forever_for` sources, `others` = everyone else. Queued and running jobs are never touched.
+- **Autoclear**: on start and every hour, finished `others` jobs older than `history_keep_days` (default 7;
+  0 = keep) are deleted the same way.
 
 ## Cleared models
 
@@ -138,8 +154,13 @@ in https://github.com/drawthingsai/draw-things-community. LTX models step in 8 f
 `license` (e.g. `"Apache-2.0 (black-forest-labs/FLUX.2-klein-4B LICENSE)"`), or RenderPool refuses to start.
 `equivalents` lists the other files (another quantization, a GGUF) a box's `model_map` may run for that
 model; it is set in the config file only, after you have accepted their pictures. There is
-no deny-list: anything not listed is never run, and a box's other files show greyed out as
-"test only", "support file" or "unknown type" on the Boxes screen. `default_model` must be one of the cleared files.
+no deny-list: anything not listed is never run, and a box's other files show grayed out as
+"test only", "support file" or "unknown type" on the Engines screen. `default_model` must be one of the cleared files.
+
+`licensed_families` (`{"file name prefix": "license text"}`) clears new files automatically: when a box's
+model list shows a generation file whose name starts with a listed prefix, it is added to the cleared list
+with that license. Use it for a model family you have already licensed, so a newly downloaded version never
+shows as "test only". Support files are never auto-cleared.
 
 `fixed` (optional) lists parameters a model always runs at, e.g. `"fixed": {"guidance_scale": 1.0}` for FLUX.2
 klein (a distilled model). RenderPool writes them into every job for that model, from the API or the page, and the
@@ -163,7 +184,9 @@ never run; set it in `test_kinds` (`{"file.ckpt": "image"|"video"|"support"}`) t
 
 ## Engine plug-ins
 
-Every engine answers three questions for one box. Write `engines/<name>.py` with one class, add it to
+Every engine answers three questions for one box. An engine that is not an A1111 front sets
+`ENDPOINTS` (e.g. `("video",)`); the default is `("txt2img", "img2img")`, and a job only goes to a box
+whose engine lists its endpoint. Write `engines/<name>.py` with one class, add it to
 `ENGINES` in `engines/__init__.py`, and make `test_engine_contract.run_contract` pass against a fake
 server for it.
 
@@ -177,14 +200,17 @@ class MyEngine:
         # raise engines.EngineTimeout when the run timed out (the caller gets 504)
 ```
 
-`base_url` is `http://127.0.0.1:<local_port>`. `run_cmd(which, argv, timeout) -> (rc, stdout)` runs an
+`base_url` is `http://127.0.0.1:<local_port>` (for `mlxserve`, `mlxserve_url` when set). `run_cmd(which, argv, timeout) -> (rc, stdout)` runs an
 argv built by `boxes.commands()`; an engine never builds its own shell command.
 
 The `a1111` plug-in: `GET /` for `is_up` (any answer below 500 counts, since API-only servers may have
 no page there); `POST /sdapi/v1/<endpoint>` for `run`; models from the Draw Things Models folder for
 `app: drawthings`, else `GET /sdapi/v1/sd-models`.
 
-**Wanted: more engines.** ComfyUI, InvokeAI and SwarmUI each have their own API and each need one
+The `comfyui` plug-in (`engines/comfyui.py`) and the `mlxserve` plug-in (`engines/mlxserve.py`) are video-only
+examples of engines with their own APIs.
+
+**Wanted: more engines.** InvokeAI and SwarmUI each have their own API and each need one
 class like `engines/a1111.py`. `test_engine_contract.py`
 checks any engine against the contract.
 
@@ -199,6 +225,7 @@ checks any engine against the contract.
 | `X-RenderPool-Key` | idempotency key. A request whose key is queued or running **attaches** to that job (one picture, several waiters); a key that finished within `key_replay_s` gets the stored response (`X-RenderPool-Replay: 1`). |
 | `X-RenderPool-Seat` | who sent the job (a person, script or AI session; up to 40 characters). Shown as 👤 on every queue and running line, and usable for `bump`. |
 | `X-RenderPool-Priority` | `high` (5), `normal` (0, default), `low` (-5) or a whole number -9..9. A new job is placed after every queued job of the same or higher priority, so equal priorities keep arrival order. Anything else is a 400. Hand moves and `bump` still reorder freely. |
+| `Prefer: respond-async` | answer at once with `202 {"item", "state", "key", "result"}` (+ `Location`, `X-RenderPool-Item`, `X-RenderPool-Key`) instead of holding the connection; collect at `GET /renderpool/api/result/<item>`. The job is always keyed (yours or a new one), its answer is kept `async_keep_s`, and resending with the same key never runs it twice. |
 | `X-RenderPool-Max-Wait` | seconds to wait for the job to **start** (default `default_max_wait_s`, 1800; `0` = no limit). If it has not started by then RenderPool answers `503 {"error": "RenderPool: still queued", "renderpool": "queued", "item", "position", ...}` with `Retry-After`, and the job keeps its place. Retry with the same key to pick it up. |
 
 Nothing depends on a header: a caller that sends none gets arrival order, a hidden prompt and one
@@ -223,7 +250,8 @@ Every picture answer carries `X-RenderPool-Backend` (the box), `X-RenderPool-Mod
   moves every queued job matching that one field to the top (or bottom), keeping their order. On the
   page, click a 👤 seat or a model chip; from the shell, `renderpool.py ctl bump --seat batch-script`.
 - Canceling only cancels queued jobs; a running job always finishes.
-- After a restart, jobs whose caller was waiting are `abandoned`; page submits are queued again.
+- After a restart, jobs whose caller was waiting are `abandoned`; page submits are queued again. An async
+  job that had not started keeps its place; one that was running is `abandoned`, never run twice.
 - `GET /renderpool/api/group/<group>` gives `{"group","paused","all_paused","queued","running","position_of_first"}`.
 
 ## Access
@@ -263,7 +291,12 @@ See `config.example.json`. Relative paths are resolved against the config file's
 | `backends` | `[]` | box records that seed the state database on the first start only. |
 | `db_path` | `state/renderpool.db` | SQLite queue, history and box settings. |
 | `outputs_dir` | `outputs` | copies of finished pictures for `keep_copies_for` sources. |
-| `keep_copies_for` | `["me","gui"]` | sources whose pictures are copied. |
+| `keep_copies_for` | `["me","gui"]` | sources whose pictures are copied (`"*"` = every source). |
+| `keep_forever_for` | `["me","gui"]` | sources whose pictures go in `outputs/mine/` and are never autocleared. |
+| `licensed_families` | `{}` | file name prefix -> license text: matching generation files are cleared automatically. |
+| `ffmpeg` | `""` | path to ffmpeg for playable clips; `""` = `PATH`, then the usual Homebrew/system places. |
+| `mlxserve_url` | `""` | base URL of an `mlxserve` box's server; `""` = `http://127.0.0.1:<local_port>`. |
+| `mlxserve_lock` | `""` | optional lock script an mlx-serve clip runs under (see `engines/mlxserve.py`); `""` = none. |
 | `hide_prompt_for` | `[]` | extra sources whose prompts are hidden (API jobs always are). |
 | `default_max_wait_s` | `1800` | wait-to-start limit when the caller sends no `X-RenderPool-Max-Wait`. |
 | `run_timeout_s` | `{"image": 900, "video": 3600}` | per-kind run timeout (caller gets 504). |
@@ -271,6 +304,7 @@ See `config.example.json`. Relative paths are resolved against the config file's
 | `notify_cmd` | `[]` | argv run once when a box needs you; the message is added as its last argument. |
 | `retry_after_s` | `30` | `Retry-After` on the still-queued 503. |
 | `key_replay_s` | `600` | how long a finished keyed answer is kept. |
+| `async_keep_s` | `86400` | how long a `Prefer: respond-async` job's answer is kept. |
 | `group_affinity` / `affinity_max_wait_s` | `true` / `120` | prefer the box a group last ran on while its expected wait is below this. |
 | `inventory_refresh_s` | `300` | how often each box's model list is re-read. |
 | `probe_interval_s` / `probe_timeout_s` | `10` / `5` | health probe (`GET /`) of idle boxes. |
@@ -296,16 +330,20 @@ renderpool.py ctl [--url URL | --config FILE] [--json] VERB
 ```
 
 The page and the CLI use one JSON API: `GET /renderpool/api/state`, `GET /renderpool/api/boxes`, and
-`POST /renderpool/api/<verb>` with a JSON body (`Content-Type: application/json`). `clear-history` takes `{}`. Box verbs:
-`box-add`, `box-edit` (a whole record), `box-remove {name}`, `pool {box, kind, on}`.
+`POST /renderpool/api/<verb>` with a JSON body (`Content-Type: application/json`). `clear-history` takes
+`{"scope": "all"|"mine"|"others"}` (default `all`). Box verbs: `box-add`, `box-edit` (a whole record; a missing
+`machine` keeps the stored one), `box-remove {name}`, `box-order {names}` (every box once),
+`box-rename {name, new_name}` (idle boxes only; queued pins and group affinity follow), `pool {box, kind, on}`.
 
 ## Tests
 
 ```sh
 python3 test_boxes.py
 python3 test_engine_contract.py
-python3 test_renderpool.py                     # about 2.5 minutes
-# or all three: python3 -m unittest discover -s . -p 'test_*.py'
+python3 test_engine_comfyui.py                 # needs ffmpeg; skipped without it
+python3 test_mlxserve.py
+python3 test_renderpool.py                     # about 4 minutes
+# or all of them: python3 -m unittest discover -s . -p 'test_*.py'
 
 dt-grpc-bridge/setup.sh && dt-grpc-bridge/.venv/bin/python -I dt-grpc-bridge/test_bridge.py   # optional
 ```

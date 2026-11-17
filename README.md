@@ -65,12 +65,14 @@ connection, byte for byte.
 | 🔋 **Laptop aware** | A laptop on battery drops out of the pool and rejoins when plugged back in. |
 | 🩺 **Self-healing** | Reopens Draw Things if it closes, steps around a machine that hangs, and retries a lost job elsewhere. |
 | ✅ **Approved models only** | Your scripts can run only the models you have cleared. Anything else is for testing from the page. |
-| 🎬 **Image and video pools** | Keep video machines separate, or let a machine do both. |
+| 🎬 **Image and video pools** | Keep video machines separate, or let a machine do both. Finished clips are kept as playable mp4 files. |
+| 🗂️ **Gallery** | Every stored picture and video on one page, filtered by sender, project or kind. Your own form pictures are kept until you clear them. |
+| ⏳ **Async jobs** | Send `Prefer: respond-async`, get the job number back at once, collect the result later. Long video clips no longer hang on one connection. |
 | 🔐 **Optional password** | One shared password for the page and the API when you open it to your network. |
 | 🧩 **Engine plug-ins** | One small class adds a new kind of engine. |
 
 <p align="center">
-  <img src="docs/images/boxes-dark.png" alt="The Boxes page in dark mode: a Mac with Draw Things, a Windows PC with Forge, a Linux box with SD.Next and a laptop with KoboldCpp" width="100%">
+  <img src="docs/images/boxes-dark.png" alt="The Engines page in dark mode: a Mac with Draw Things, a Windows PC with Forge, a Linux box with SD.Next and a laptop with KoboldCpp" width="100%">
 </p>
 
 ## Works with
@@ -92,8 +94,11 @@ a pool, and you can mix them freely.
 we have not run it in a pool ourselves yet. Tried one? Please
 [open an issue](https://github.com/GH-tjf/renderpool/issues) and tell us how it went.
 
-**Coming later:** [ComfyUI](https://github.com/comfyanonymous/ComfyUI),
-[InvokeAI](https://github.com/invoke-ai/InvokeAI) and
+**Video engines:** [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (lip-synced MiniMax H3 clips) and
+mlx-serve (video models on Apple Silicon) join the video pool through their own engine plug-ins; see
+[Video engines](#video-engines-comfyui-and-mlx-serve) below.
+
+**Coming later:** [InvokeAI](https://github.com/invoke-ai/InvokeAI) and
 [SwarmUI](https://github.com/mcmonkeyprojects/SwarmUI) use their own APIs and need an engine plug-in.
 Each is one small class ([how](docs/GUIDE.md#engine-plug-ins)), and contributions are very welcome.
 
@@ -108,7 +113,7 @@ cp config.example.json config.json
 python3 renderpool.py serve --config config.json
 ```
 
-Open **http://127.0.0.1:7875/renderpool/**, click **Boxes**, and add your machines. Then send your
+Open **http://127.0.0.1:7875/renderpool/**, click **Engines**, and add your machines. Then send your
 first picture:
 
 ```sh
@@ -144,7 +149,7 @@ Already have a script that talks to AUTOMATIC1111 on port 7860? Change its addre
 }
 ```
 
-`backends` only seeds the database on the first start. After that, the **Boxes** page is where machines
+`backends` only seeds the database on the first start. After that, the **Engines** page is where machines
 are added and changed. `model_map` tells RenderPool that the PC's file is the same model under another
 name.
 </details>
@@ -152,6 +157,50 @@ name.
 Prefer a command? `pip install .` inside the clone, then `renderpool serve --config config.json`.
 To run it at login, see [Running it as a service](docs/GUIDE.md#running-it-as-a-service) (launchd and
 systemd examples included).
+
+## Engines and machines
+
+Each entry on the **Engines** page is one engine on one machine (the code and API still call it a
+*box*). One machine can run several engines, for example Draw Things and ComfyUI on the same Mac. Give
+them the same **Machine** name and RenderPool runs only one job at a time between them, so a picture
+never starts in the middle of a clip on the same GPU. Drag engines into any order, and rename an idle
+one from its edit form.
+
+A Draw Things machine that runs the headless gRPC server instead of the app sets `models_dir` (a folder
+under `~/`): RenderPool lists that folder and skips the app checks and relaunch.
+
+## Video engines: ComfyUI and mlx-serve
+
+Both take jobs on `POST /v1/video/generations` (pictures never go to them, and clips never go to a
+Draw Things box) and answer in the same shape: base64 raw RGB frames plus PCM sound. RenderPool stores
+each finished clip as a playable mp4 (with sound) when `ffmpeg` is installed.
+
+- **ComfyUI** (`"engine": "comfyui"`): runs a MiniMax H3 reference-to-video (lip sync) graph on a GGUF
+  model. It needs the ComfyUI-GGUF and ComfyUI-ClipProj node packs, a node pack with the MiniMax H3 nodes,
+  and the model files named in `engines/comfyui.py`. The box's models are the GGUF files ComfyUI can
+  load; `model_map` can map an `"org/model"` id that callers send onto one of them. `ffmpeg` is needed on
+  the RenderPool machine.
+- **mlx-serve** (`"engine": "mlxserve"`): the base URL is `mlxserve_url`, else the box's `local_port`
+  on 127.0.0.1. For each clip it unloads the other resident models, loads the clip's model, and puts the
+  others back afterward. `mlxserve_lock` (off by default) names a lock script shared with other users
+  of the same server; its two-command protocol is described at the top of `engines/mlxserve.py`.
+
+## Async jobs
+
+A long clip should not depend on one HTTP connection staying open. Add `Prefer: respond-async` to any
+job (`/sdapi/v1/txt2img`, `/sdapi/v1/img2img` or `/v1/video/generations`) and RenderPool answers at once:
+
+```
+202 Accepted
+Location: /renderpool/api/result/42
+{"item": 42, "state": "queued", "key": "async-…", "result": "/renderpool/api/result/42"}
+```
+
+Poll `GET /renderpool/api/result/42`: 202 while it is queued or running, then 200 with the engine's
+answer. The answer is kept for `async_keep_s` (default 24 hours). The job is always keyed (your
+`X-RenderPool-Key`, or a new key returned to you), so sending it again with the same key returns the
+same job, never a second run. After a restart, an async job that had not started keeps its place; one
+that was running ends `abandoned` and is never run twice.
 
 ## Questions
 

@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RenderPool Gallery</title>
+<style>
+/* header + colors: the same as the RenderPool page (static/index.html), so the Gallery reads as one of its tabs */
+:root {
+  --bg: #f4f2fb; --panel: #ffffff; --ink: #1d1a2b; --muted: #6b6785; --line: #e3dff2;
+  --accent: #6d4aff; --ok: #12a46b; --warn: #c27a12; --bad: #d23a5f; --chip: #f0edfa;
+  --grad: linear-gradient(100deg, #6d4aff 0%, #d94cff 45%, #ff6a88 75%, #ffb347 100%);
+  --glow: 0 1px 2px rgba(40, 20, 90, .06), 0 8px 24px rgba(80, 50, 180, .06);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f0d18; --panel: #191626; --ink: #ece9f7; --muted: #a29cbd; --line: #2c2742;
+    --accent: #9b84ff; --ok: #3ddc97; --warn: #ffc15e; --bad: #ff6b8b; --chip: #241f37;
+    --glow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(90, 60, 200, .12);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f0d18; --panel: #191626; --ink: #ece9f7; --muted: #a29cbd; --line: #2c2742;
+  --accent: #9b84ff; --ok: #3ddc97; --warn: #ffc15e; --bad: #ff6b8b; --chip: #241f37;
+  --glow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(90, 60, 200, .12);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+  padding: 10px 16px; background: var(--panel); position: sticky; top: 0; z-index: 2; box-shadow: var(--glow); }
+header::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--grad); }
+h1 { font-size: 20px; margin: 0; letter-spacing: -.01em; }
+h1 .brand { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; font-weight: 800; }
+h1 .logo { display: inline-block; width: 18px; height: 18px; border-radius: 6px; background: var(--grad);
+  vertical-align: -2px; margin-right: 6px; box-shadow: 0 0 12px rgba(217, 76, 255, .45); }
+button { font: inherit; color: inherit; background: var(--chip); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+.tabs { display: flex; gap: 4px; }
+.tabs button[aria-selected="true"] { background: var(--grad); color: #fff; border-color: transparent; font-weight: 600; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.status { font-weight: 600; }
+.paused { color: var(--warn); }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 12px 16px 0; }
+a { color: var(--accent); }
+@media (max-width: 560px) { header { padding: 8px 12px; } header h1 .sub { display: none; } }
+label { font-size: 13px; color: var(--muted); display: flex; gap: 6px; align-items: center; }
+select { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; max-width: 46vw; }
+#count { font-size: 13px; color: var(--muted); }
+main { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--glow); overflow: hidden; }
+.card a.pic { display: block; aspect-ratio: 1 / 1; background: var(--chip); }
+.card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.card a.pic { position: relative; }
+.card .play { position: absolute; left: 8px; bottom: 8px; padding: 2px 8px; border-radius: 8px; background: rgba(0,0,0,.65); color: #fff; font-size: 13px; }
+.meta { padding: 6px 8px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.meta b { color: var(--ink); font-weight: 600; }
+.mine { color: var(--accent); }
+.empty { grid-column: 1 / -1; color: var(--muted); padding: 24px 0; }
+@media (max-width: 480px) { main { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="logo" aria-hidden="true"></span><span class="brand">RenderPool</span> <span class="muted small sub">one queue for all your image machines</span></h1>
+  <div class="tabs" role="tablist">
+    <button id="tab-pools" role="tab" aria-selected="false">Pools</button>
+    <button id="tab-boxes" role="tab" aria-selected="false">Engines</button>
+    <button id="tab-settings" role="tab" aria-selected="false">Settings</button>
+    <button id="tab-gallery" role="tab" aria-selected="true">Gallery</button>
+  </div>
+  <div class="row">
+    <span id="gstate" class="status"></span>
+    <button id="pauseAll">Pause all</button>
+    <button id="theme" title="Toggle light/dark">◐</button>
+  </div>
+</header>
+<div class="filters">
+  <label>Show <select id="scope"><option value="mine">My form pictures</option><option value="others">API pictures</option><option value="all">Everything</option></select></label>
+  <label>Kind <select id="kind"><option value="">pictures and videos</option><option value="image">pictures</option><option value="video">videos</option></select></label>
+  <label>Seat <select id="seat"><option value="">any</option></select></label>
+  <label>Project <select id="group"><option value="">any</option></select></label>
+  <span id="count"></span>
+</div>
+<main id="grid"></main>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  // ---- the RenderPool header: tabs go back to the main page's views; status, Pause all and theme work as there
+  ["pools", "boxes", "settings"].forEach(function (t) {
+    $("tab-" + t).onclick = function () {
+      try { localStorage.setItem("renderpool-tab", t); } catch (e) {}
+      location.href = "/renderpool/#" + t;
+    };
+  });
+  try { var th = localStorage.getItem("renderpool-theme"); if (th) document.documentElement.setAttribute("data-theme", th); } catch (e) {}
+  $("theme").onclick = function () {
+    var cur = document.documentElement.getAttribute("data-theme");
+    var dark = cur ? cur === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    var nxt = dark ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", nxt);
+    try { localStorage.setItem("renderpool-theme", nxt); } catch (e) {}
+  };
+  var paused = false;
+  function status() {
+    fetch("/renderpool/api/status", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (s) {
+      paused = !!s.paused;
+      $("gstate").textContent = paused ? "PAUSED" : "running";
+      $("gstate").className = "status" + (paused ? " paused" : "");
+      $("pauseAll").textContent = paused ? "Resume all" : "Pause all";
+    }).catch(function () {});
+  }
+  $("pauseAll").onclick = function () {
+    fetch("/renderpool/api/" + (paused ? "resume" : "pause"), {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"})
+      .then(status, status);
+  };
+  status();
+  setInterval(status, 3000);
+
+  var q = new URLSearchParams(location.search);
+  ["scope", "seat", "group"].forEach(function (k) { if (q.get(k) != null) $(k).dataset.want = q.get(k); });
+  if ($("scope").dataset.want) $("scope").value = $("scope").dataset.want;
+  if (q.get("kind")) $("kind").value = q.get("kind");
+  function fill(sel, values) {
+    var keep = sel.value || sel.dataset.want || "";
+    while (sel.options.length > 1) sel.remove(1);
+    values.forEach(function (v) { var o = document.createElement("option"); o.value = v; o.textContent = v; sel.appendChild(o); });
+    sel.value = values.indexOf(keep) >= 0 ? keep : "";
+    delete sel.dataset.want;
+  }
+  function when(t) {
+    var d = new Date(t * 1000);
+    return d.toLocaleDateString(undefined, {month: "numeric", day: "numeric"}) + " " +
+           d.toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"});
+  }
+  function load() {
+    var p = new URLSearchParams({scope: $("scope").value, limit: "2000"});
+    if ($("kind").value) p.set("kind", $("kind").value);
+    if ($("seat").value || $("seat").dataset.want) p.set("seat", $("seat").value || $("seat").dataset.want);
+    if ($("group").value || $("group").dataset.want) p.set("group", $("group").value || $("group").dataset.want);
+    history.replaceState(null, "", "?" + p.toString().replace(/&?limit=2000/, ""));
+    fetch("/renderpool/api/gallery?" + p.toString(), {credentials: "same-origin"}).then(function (r) { return r.json(); }).then(function (j) {
+      fill($("seat"), j.seats || []);
+      fill($("group"), j.groups || []);
+      var grid = $("grid");
+      grid.textContent = "";
+      var items = j.items || [];
+      $("count").textContent = items.length + " picture" + (items.length === 1 ? "" : "s");
+      if (!items.length) {
+        var e = document.createElement("div"); e.className = "empty"; e.textContent = j.error || "No stored pictures match."; grid.appendChild(e); return;
+      }
+      items.forEach(function (it) {
+        var c = document.createElement("div"); c.className = "card";
+        var a = document.createElement("a"); a.className = "pic"; a.href = it.full || it.thumb; a.target = "_blank";
+        a.title = it.video ? "play the video" : it.full ? "open the full picture" : "only a small copy is stored for this picture";
+        if (it.video) a.href = it.full;
+        if (it.thumb || !it.video) { var img = document.createElement("img"); img.loading = "lazy"; img.alt = ""; img.src = it.thumb || it.full; a.appendChild(img); }
+        if (it.video) { var pb = document.createElement("span"); pb.className = "play"; pb.textContent = "▶ play"; a.appendChild(pb); }
+        c.appendChild(a);
+        var m = document.createElement("div"); m.className = "meta";
+        var b = document.createElement("b"); b.textContent = "#" + it.id + " "; m.appendChild(b);
+        m.appendChild(document.createTextNode(when(it.finished)));
+        var who = document.createElement("div");
+        if (it.mine) { who.className = "mine"; who.textContent = "mine (form)"; }
+        else who.textContent = [it.seat, it.group, it.source].filter(Boolean).join(" · ");
+        m.appendChild(who);
+        if (it.model) { var md = document.createElement("div"); md.textContent = it.model; m.appendChild(md); }
+        c.appendChild(m); grid.appendChild(c);
+      });
+    }).catch(function () { $("count").textContent = "could not load the gallery"; });
+  }
+  ["scope", "seat", "group", "kind"].forEach(function (k) { $(k).onchange = load; });
+  load();
+})();
+</script>
+</body>
+</html>

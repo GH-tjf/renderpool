@@ -33,6 +33,7 @@ launchd, one bridge per Draw Things machine: `../examples/launchd/io.github.rend
 | `DT_BRIDGE_PORT` | `7864` | bridge listen port, always on 127.0.0.1 |
 | `DT_BRIDGE_TIMEOUT_S` | `1200` | per request, including waiting for an earlier job |
 | `DT_BRIDGE_STALL_S` | `120` | Draw Things silent this long mid-job: cancel, answer 503 + `X-Box-Down` (RenderPool requeues); 0 = off |
+| `DT_BRIDGE_VIDEO_STALL_S` | `900` | the same silence window for video jobs (a clip's final decode sends nothing for minutes) |
 | `DT_BRIDGE_PROBE_TIMEOUT_S` | `5` | `GET /` Echo timeout |
 | `DT_GRPC_TLS` | `1` | `0` for a server with TLS off |
 | `DT_BRIDGE_DEFAULT_SAMPLER` | `DDIMTrailing` | used when the request names no sampler or an unknown one |
@@ -54,7 +55,9 @@ against the server's file list), `width`, `height`, `steps`, `seed` (-1 or missi
 is in `info`), `guidance_scale` or `cfg_scale`, `strength` or `denoising_strength` (img2img; txt2img is
 always 1.0), `batch_size`, `batch_count` or `n_iter`, `sampler` or `sampler_name` (Draw Things names,
 their display names, and the matching A1111 names), `shift` (also turns off resolution-dependent shift so
-it takes effect), `init_images` (first = canvas, every further one = moodboard), `moodboard_images`.
+it takes effect), `init_images` (first = canvas, every further one = moodboard), `moodboard_images`,
+`mask` (img2img: white = repaint at `strength`, black = keep), `mask_blur`, `inpainting_mask_invert`, and for
+video models `num_frames` (1-201) and `fps` (1-30).
 
 Anything else is listed in `info.ignored`, never dropped silently. Defaults the bridge filled in are in
 `info.defaults_used`; resizes, roundings and fallbacks are in `info.notes`.
@@ -67,7 +70,7 @@ Errors: `{"error": "..."}` with 400 bad input, 503 Draw Things unreachable, 500 
 - One generation at a time (Draw Things renders serially); a second request waits inside its timeout.
 - Width/height go to Draw Things rounded up to a multiple of 64; the output is resized back to the exact
   size asked for. The init image is resized to the rounded size (aspect not preserved).
-- Not supported: masks/inpainting, LoRAs, ControlNets other than the moodboard, hires fix, upscalers,
+- Not supported: LoRAs, ControlNets other than the moodboard, hires fix, upscalers,
   face restoration, refiner, a server shared secret. Unwritten configuration fields take Draw Things'
   `config.fbs` defaults, not whatever the app's UI currently has.
 - Moodboard images above 2048 px are scaled down; at most 8.

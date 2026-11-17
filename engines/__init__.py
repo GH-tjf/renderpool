@@ -33,5 +33,12 @@ class EngineTimeout(Exception):
 
 
 from engines.a1111 import A1111Engine  # noqa: E402
+from engines.mlxserve import MlxServeEngine  # noqa: E402
+from engines.comfyui import ComfyUIEngine  # noqa: E402
 
-ENGINES = {"a1111": A1111Engine}
+ENGINES = {"a1111": A1111Engine, "mlxserve": MlxServeEngine, "comfyui": ComfyUIEngine}
+
+
+def endpoints_of(engine):
+    """-> the job endpoints an engine runs (an engine without ENDPOINTS runs the A1111 pair)."""
+    return tuple(getattr(engine, "ENDPOINTS", ("txt2img", "img2img")))

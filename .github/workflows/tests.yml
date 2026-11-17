@@ -31,6 +31,10 @@ jobs:
         run: python test_boxes.py
       - name: test_engine_contract
         run: python test_engine_contract.py
+      - name: test_engine_comfyui
+        run: python test_engine_comfyui.py
+      - name: test_mlxserve
+        run: python test_mlxserve.py
       - name: test_renderpool
         run: python test_renderpool.py
       - name: package builds and the command starts

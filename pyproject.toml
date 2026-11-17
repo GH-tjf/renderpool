@@ -47,4 +47,4 @@ renderpool = "."
 "renderpool.engines" = "engines"
 
 [tool.setuptools.package-data]
-renderpool = ["static/index.html", "config.example.json"]
+renderpool = ["static/index.html", "static/gallery.html", "config.example.json"]

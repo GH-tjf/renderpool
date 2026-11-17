@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boxes as boxlib  # noqa: E402
-from engines import ENGINES, BoxSaysDown, EngineDown, EngineTimeout  # noqa: E402
+from engines import ENGINES, BoxSaysDown, EngineDown, EngineTimeout, endpoints_of  # noqa: E402
 
 VERSION = "0.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -59,10 +60,12 @@ DEFAULTS = {
     "pool_log_path": "state/pool-changes.log",   # one line per pool tick/untick: when, box, pool, ON/OFF, who
     "pool_log_keep_days": 14,       # lines older than this are trimmed (start + hourly); 0 = keep
     "keep_copies_for": ["me", "gui"],
+    "keep_forever_for": ["me", "gui"],   # these sources' pictures (the page form): stored in outputs/mine/, never auto-cleared
     "hide_prompt_for": [],          # extra: every API job's prompt is hidden anyway; this also hides page submits
     "default_max_wait_s": 1800,     # >= the longest time a caller holds its request open
     "retry_after_s": 30,
     "key_replay_s": 600,
+    "async_keep_s": 86400,          # a job sent with "Prefer: respond-async" keeps its reply this long
     "group_affinity": True,
     "affinity_max_wait_s": 120,
     "inventory_refresh_s": 300,
@@ -88,8 +91,15 @@ DEFAULTS = {
     "test_sources": ["me", "gui"],  # sources that may also run TEST models: any generation model a box holds that is not cleared
     "test_kinds": {},           # {"file.ckpt": "image"|"video"|"support"}: overrides the file-name rule below
     "test_notes": {},           # {"file name prefix": "license status shown beside matching test models"}
+    "licensed_families": {},    # {"file name prefix": "license text"}: a generation file a box holds whose name starts
+                                # with a prefix is CLEARED automatically with that license (a family you already
+                                # licensed never shows as "test only" when a new version is downloaded)
     "backends": [],             # box records that seed the state database on the first start only
     "drawthings_models_dir": boxlib.DT_MODELS_DIR,
+    "ffmpeg": "",                   # ffmpeg for playable clips; "" = PATH, then the usual Homebrew/system places
+    "mlxserve_url": "",             # engine "mlxserve" (video clips on an mlx-serve server): its base URL;
+                                    # "" = http://127.0.0.1:<the box's local_port>
+    "mlxserve_lock": "",            # optional lock script an mlxserve clip runs under (see engines/mlxserve.py); "" = none
     "verbose": False,
 }
 
@@ -111,7 +121,8 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 """
 # columns added after v1.0; added in place to an older database
 MIGRATIONS = (("dkey", "TEXT"), ("resp_status", "INTEGER"), ("resp_ctype", "TEXT"), ("resp_body", "BLOB"),
-              ("thumb", "TEXT"), ("frames", "INTEGER"), ("seat", "TEXT"))
+              ("thumb", "TEXT"), ("frames", "INTEGER"), ("seat", "TEXT"),
+              ("keep_s", "REAL"))   # per-item reply retention (async jobs); NULL = key_replay_s
 SEAT_RE = re.compile(r"[^A-Za-z0-9 _.:@-]")
 PRIORITY_WORDS = {"high": 5, "normal": 0, "low": -5}
 
@@ -152,7 +163,7 @@ VIDEO_RE = re.compile(r"^(ltx|wan_?2|wan_v2|hunyuan_?video|minimax_h3|svd|stable
 IMAGE_RE = re.compile(r"^(flux|sd_v|sd_xl|sdxl|sd3|sd_3|stable_diffusion|qwen_image|hidream|z_image|chroma|kolors|"
                       r"auraflow|pixart|playground|ssd_1b|segmind|wurstchen|kandinsky_?[2-5]|lumina|hunyuan_?image)",
                       re.I)
-FILE_RE = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$")   # an outputs/ file: name, or folder/name (video frames)
+FILE_RE = re.compile(r"^(mine/)?[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$")   # an outputs/ file: name, or folder/name (video frames)
 INDEXES = """
 CREATE INDEX IF NOT EXISTS items_state ON items(state, position);
 CREATE INDEX IF NOT EXISTS items_dkey ON items(dkey);
@@ -257,6 +268,10 @@ def load_config(path=None, overrides=None):
     tn = cfg["test_notes"]
     if not isinstance(tn, dict) or any(not isinstance(v, str) for v in tn.values()):
         raise SystemExit("renderpool: test_notes must be {\"file name prefix\": \"text\"}")
+    lf = cfg["licensed_families"]
+    if not isinstance(lf, dict) or any(not isinstance(k, str) or not k or not isinstance(v, str) or not v.strip()
+                                       for k, v in lf.items()):
+        raise SystemExit("renderpool: licensed_families must map each file name prefix to its license text")
     return cfg
 
 
@@ -363,6 +378,93 @@ def make_thumb(raw, dest_dir, stem, px):
     return stem + ext
 
 
+# ---------------------------------------------------------------------------------------------- video
+CLIP_NAME = "clip.mp4"          # a video's playable copy: <stamp>-video/clip.mp4 (or <old frames folder>/clip.mp4)
+RAW_FORMATS = ("rgb8", "rgb24")  # mlx-serve /v1/video/generations: "data" = base64 raw RGB frames
+AUDIO_FORMATS = {"pcm_s16le": "s16le", "pcm_s32le": "s32le", "pcm_f32le": "f32le"}
+
+
+def find_ffmpeg(configured=""):
+    """-> a runnable ffmpeg path, or None. launchd's PATH has no Homebrew, so the usual places are tried too."""
+    for p in [configured, shutil.which("ffmpeg") or "", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]:
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def png_rgb(raw, w, h):
+    """One raw RGB frame (w*h*3 bytes) -> PNG bytes. Standard library only."""
+    import struct
+    import zlib
+    rows = b"".join(b"\x00" + raw[y * w * 3:(y + 1) * w * 3] for y in range(h))
+
+    def chunk(kind, data):
+        c = struct.pack(">I", len(data)) + kind + data
+        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (PNG_MAGIC + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+
+
+def encode_mp4(ffmpeg, out, fps, pngs=None, raw=None, w=0, h=0, audio=None, timeout=900):
+    """Write a playable H.264 mp4 (with AAC sound when audio=(bytes, ffmpeg -f name, rate, channels)).
+    Frames come from pngs (a list of PNG bytes) or raw (RGB frames, w x h). -> True when out is a non-empty file."""
+    try:
+        fps = float(fps)
+    except (TypeError, ValueError):
+        fps = 24.0
+    if not (0 < fps <= 120):
+        fps = 24.0
+    with tempfile.TemporaryDirectory(prefix="renderpool-video-") as td:
+        if raw is not None:
+            src = os.path.join(td, "v.raw")
+            with open(src, "wb") as f:
+                f.write(raw)
+            args = ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (w, h), "-r", "%g" % fps, "-i", src]
+        else:
+            for i, p in enumerate(pngs or []):
+                with open(os.path.join(td, "f%05d.png" % i), "wb") as f:
+                    f.write(p)
+            args = ["-framerate", "%g" % fps, "-i", os.path.join(td, "f%05d.png")]
+        if audio:
+            a = os.path.join(td, "a.raw")
+            with open(a, "wb") as f:
+                f.write(audio[0])
+            args += ["-f", audio[1], "-ar", str(int(audio[2])), "-ac", str(int(audio[3])), "-i", a]
+        tmp = out + ".part.mp4"
+        cmd = ([ffmpeg, "-v", "error", "-y"] + args
+               + ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p",
+                  "-movflags", "+faststart"] + (["-c:a", "aac", "-b:a", "160k", "-shortest"] if audio else []) + [tmp])
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=timeout)
+        except Exception:  # noqa: BLE001 - missing, timed out
+            return False
+        if p.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False
+        os.replace(tmp, out)
+        return True
+
+
+def parse_range(header, size):
+    """HTTP Range "bytes=a-b" / "bytes=a-" / "bytes=-n" -> (start, end) inclusive, "bad" (416), or None (send all)."""
+    m = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", header or "")
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    if m.group(1):
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else size - 1
+    else:
+        start, end = max(0, size - int(m.group(2))), size - 1
+    end = min(end, size - 1)
+    if start > end or start >= size:
+        return "bad"
+    return start, end
+
+
 class Box(object):
     """One machine running one engine. It runs one job at a time, whatever the pool."""
 
@@ -411,6 +513,9 @@ class Box(object):
         """The one-line state the Pools screen shows."""
         if self.current is not None:
             return "drawing"
+        mate = broker.machine_busy(self)
+        if mate is not None:
+            return "waiting: %s is drawing on the same machine" % mate.name
         if self.needs_you:
             return NEEDS_YOU_TEXT
         if self.relaunching:
@@ -425,6 +530,9 @@ class Box(object):
 
 
 # ---------------------------------------------------------------------------------------------- broker
+
+MINE = "mine"   # outputs/ subfolder for keep_forever_for sources
+
 
 class Broker(object):
     def __init__(self, cfg, box_cmd=None, spawn=None):
@@ -504,6 +612,27 @@ class Broker(object):
             return None
         return k
 
+    def clear_licensed(self, files):
+        """Clear every generation file in `files` whose name starts with a licensed_families prefix.
+        -> the files newly cleared. Support files (VAEs, encoders) are left alone."""
+        fams = self.cfg.get("licensed_families") or {}
+        added = []
+        for f in sorted(files or ()):
+            if f in self.cleared:
+                continue
+            best = max((p for p in fams if f.startswith(p)), key=len, default="")
+            kind = classify_file(f, self.cfg.get("test_kinds")) if best else None
+            if kind not in ("image", "video"):
+                continue
+            m = {"file": f, "kind": kind, "label": f, "equivalents": [], "license": fams[best],
+                 "auto": "licensed family %s" % best}
+            self.cfg["cleared_models"].append(m)
+            self.cleared[f] = m
+            added.append(f)
+        if added:
+            self.log("cleared by licensed family: %s" % ", ".join(added))
+        return added
+
     def test_note(self, model_file):
         best = ""
         for prefix, text in (self.cfg.get("test_notes") or {}).items():
@@ -548,8 +677,16 @@ class Broker(object):
 
         def run_cmd(which, argv, timeout):
             return self.box_cmd(name, which, argv, timeout)
-        return ENGINES[rec["engine"]]("http://127.0.0.1:%d" % boxlib.http_port(rec), rec, run_cmd=run_cmd,
-                                      dt_models_dir=self.cfg["drawthings_models_dir"])
+        url = "http://127.0.0.1:%d" % boxlib.http_port(rec)
+        if rec["engine"] == "mlxserve":
+            url = self.cfg.get("mlxserve_url") or url
+        eng = ENGINES[rec["engine"]](url, rec, run_cmd=run_cmd, dt_models_dir=self.cfg["drawthings_models_dir"])
+        if hasattr(eng, "mutex"):
+            m = os.path.expanduser(self.cfg.get("mlxserve_lock") or "")
+            eng.mutex = os.path.normpath(m) if m and os.path.exists(m) else ""
+            if m and not eng.mutex:
+                self.log("box %s: engine lock %s not found; clips run without it" % (rec["name"], m))
+        return eng
 
     def box_commands(self, b):
         return boxlib.commands(b.rec, self.cfg["drawthings_models_dir"])
@@ -559,9 +696,13 @@ class Broker(object):
         """After a restart: API items whose caller is gone are abandoned; GUI items run again."""
         now = time.time()
         with self.lock:
+            # an async job (keep_s set) that never started keeps its place: nothing drew it yet
             self.db.execute(
                 "UPDATE items SET state='abandoned', finished=?, error='broker restarted; caller gone', body=NULL "
-                "WHERE state IN ('queued','running') AND has_caller=1", (now,))
+                "WHERE state IN ('queued','running') AND has_caller=1 AND NOT (state='queued' AND keep_s IS NOT NULL)", (now,))
+            # one that was RUNNING ends abandoned above and is never re-run: the engine may already have drawn it
+            for r in self.db.execute("SELECT id FROM items WHERE state='queued' AND keep_s IS NOT NULL").fetchall():
+                self.events.setdefault(r["id"], threading.Event())
             self.db.execute(
                 "UPDATE items SET state='queued', backend=NULL, run_model=NULL, started=NULL "
                 "WHERE state='running' AND has_caller=0")
@@ -655,9 +796,11 @@ class Broker(object):
         if model not in self.cleared and (source or "api") not in self.cfg["test_sources"]:
             return None, (422, "RenderPool: model %s is not on the cleared list (test models run only for sources %s)"
                           % (model, ", ".join(self.cfg["test_sources"]) or "none"))
-        params = dict((k, v) for k, v in body.items() if k != "init_images")
-        if "init_images" in body:
-            params["init_images"] = "%d image(s)" % len(body.get("init_images") or [])
+        blobs = ("init_images", "moodboard_images", "ref_images", "ref_audios")   # pictures/sound: counted, never stored twice
+        params = dict((k, v) for k, v in body.items() if k not in blobs)
+        for k in blobs:
+            if k in body:
+                params[k] = "%d %s" % (len(body.get(k) or []), "sound(s)" if k == "ref_audios" else "image(s)")
 
         def as_int(v):
             try:
@@ -666,8 +809,9 @@ class Broker(object):
                 return None
 
         with self.wake:
-            if not self.holders(model, pin):  # "no box can run this" is said at once, never a silent wait
-                return None, (422, "RenderPool: no box that can do %s holds model %s" % (kind, model))
+            if not self.holders(model, pin, endpoint):  # "no box can run this" is said at once, never a silent wait
+                return None, (422, "RenderPool: no box that can do %s holds model %s%s" % (
+                    kind, model, " for /v1/video/generations" if endpoint == "video" else ""))
             pos = self._insert_position(priority)
             cur = self.db.execute(
                 "INSERT INTO items(created, source, grp, label, priority, endpoint, model, width, height, steps, "
@@ -696,8 +840,8 @@ class Broker(object):
                 if row and row["id"] in self.events:
                     return "wait", self._register_waiter(row["id"])
                 row = self.db.execute(
-                    "SELECT * FROM items WHERE dkey=? AND resp_body IS NOT NULL AND finished>=? "
-                    "ORDER BY finished DESC LIMIT 1", (key, time.time() - float(self.cfg["key_replay_s"]))).fetchone()
+                    "SELECT * FROM items WHERE dkey=? AND resp_body IS NOT NULL AND finished>=?-COALESCE(keep_s, ?) "
+                    "ORDER BY finished DESC LIMIT 1", (key, time.time(), float(self.cfg["key_replay_s"]))).fetchone()
                 if row:
                     return "reply", (row["resp_status"], row["resp_ctype"] or "application/json", row["resp_body"],
                                      {"X-RenderPool-Backend": row["backend"] or "", "X-RenderPool-Model": row["run_model"] or "",
@@ -707,6 +851,35 @@ class Broker(object):
             if err:
                 return "reply", (err[0], "application/json", jdump({"error": err[1]}).encode(), {})
             return "wait", self._register_waiter(item_id)
+
+    def api_submit_async(self, endpoint, data, source="api", group="", label="", pin="", key="", seat="", priority=0):
+        """"Prefer: respond-async": queue the job and answer AT ONCE with its item id, so a long clip never
+        depends on one HTTP connection. -> (status, ctype, body, headers).
+
+        The job is always keyed (the caller's X-RenderPool-Key, else a new one returned to it), so a resend with the
+        same key returns the SAME item and never queues a second run. Its reply is kept async_keep_s after it finishes;
+        collect it at GET /renderpool/api/result/<id> (202 while queued/running). A job that was running when
+        RenderPool restarts ends "abandoned", never re-run: the engine may already have drawn it."""
+        key = key or "async-" + uuid.uuid4().hex
+        keep = float(self.cfg["async_keep_s"])
+        with self.wake:
+            row = self.db.execute("SELECT id, state FROM items WHERE dkey=? AND (state IN ('queued','running') OR "
+                                  "(resp_body IS NOT NULL AND finished>=?-COALESCE(keep_s, ?))) ORDER BY id DESC LIMIT 1",
+                                  (key, time.time(), float(self.cfg["key_replay_s"]))).fetchone()
+            if row:
+                item_id, state = row["id"], row["state"]
+            else:
+                item_id, err = self.enqueue(endpoint, data, source=source, group=group, label=label,
+                                            pin=pin, has_caller=True, key=key, seat=seat, priority=priority)
+                if err:
+                    return err[0], "application/json", jdump({"error": err[1]}).encode(), {}
+                self.db.execute("UPDATE items SET keep_s=? WHERE id=?", (keep, item_id))
+                state = "queued"
+        url = "/renderpool/api/result/%d" % item_id
+        body = {"item": item_id, "state": state, "key": key, "result": url}
+        return 202, "application/json", jdump(body).encode(), {
+            "Location": url, "Retry-After": str(int(self.cfg["retry_after_s"])),
+            "X-RenderPool-Item": str(item_id), "X-RenderPool-Key": key}
 
     def _register_waiter(self, item_id):
         """Called under the lock in the same step that found/created the item. -> (item id, its Event)."""
@@ -816,7 +989,19 @@ class Broker(object):
         """-> the model file to send to box b, or None when b cannot run this item (pin, inventory)."""
         if item["pin"] and item["pin"] != b.name:
             return None
+        if item["endpoint"] not in endpoints_of(b.engine):
+            return None   # a clip never goes to a Draw Things box, a picture never to the clip engine
         return self.file_on(b, item["model"]) or self.prompt_test_file(b, item["model"])
+
+    def machine_busy(self, b):
+        """-> another box on the same machine (rec "machine") that is running a job, else None."""
+        m = b.rec.get("machine")
+        if not m:
+            return None
+        for o in self.boxes:
+            if o is not b and o.current is not None and o.rec.get("machine") == m:
+                return o
+        return None
 
     def eligible(self, b, kind):
         """True when box b may be given a new job of this kind: checked in that pool, up, not needs-you,
@@ -824,10 +1009,11 @@ class Broker(object):
         return (b.in_pool(kind) and b.up and not b.needs_you and not b.relaunching
                 and (not b.rec["laptop"] or b.on_ac is True))
 
-    def holders(self, model, pin=""):
+    def holders(self, model, pin="", endpoint=None):
         """-> boxes able to do this model's kind that hold the model, checked in its pool or not."""
         kind = self.kind_of(model)
         return [b for b in self.boxes if kind in b.rec["abilities"] and (not pin or b.name == pin)
+                and (endpoint is None or endpoint in endpoints_of(b.engine))
                 and (self.file_on(b, model) is not None or self.prompt_test_file(b, model) is not None)]
 
     def expected_seconds(self, b, model, w, h):
@@ -846,9 +1032,15 @@ class Broker(object):
     def _dispatch_once(self):
         if self.stopping or self.get_setting("paused", False):
             return
-        idle = [b for b in self.boxes if b.current is None]   # one job per box, whatever the pool
+        # one job per box, whatever the pool - and one per MACHINE when boxes share one (rec "machine")
+        idle = [b for b in self.boxes if b.current is None and self.machine_busy(b) is None]
         if not idle:
             return
+
+        def take(b):
+            for o in list(idle):
+                if o is b or (b.rec.get("machine") and o.rec.get("machine") == b.rec.get("machine")):
+                    idle.remove(o)
         for item in self.runnable_items():
             if not idle:
                 break
@@ -862,7 +1054,7 @@ class Broker(object):
             if aff is not None:
                 aff_model = self.model_for(item, aff)
                 if aff in ready and aff_model is not None:
-                    idle.remove(aff)
+                    take(aff)
                     self._assign(item, aff, aff_model,
                                  self.expected_seconds(aff, aff_model, item["width"], item["height"]))
                     continue
@@ -878,7 +1070,7 @@ class Broker(object):
                 continue  # waits for a busy holder; later items may still use other idle boxes
             choices.sort(key=lambda c: (c[0], c[1]))
             expect, _, b, model = choices[0]
-            idle.remove(b)
+            take(b)
             self._assign(item, b, model, expect)
 
     def _affinity_backend(self, item):
@@ -1010,13 +1202,21 @@ class Broker(object):
         A full copy is kept only for keep_copies_for sources (a video's frames go in one folder).
         -> (full copy file | None, thumbnail file | None, frame count for a video | None)."""
         with self.lock:
-            row = self.db.execute("SELECT source, model FROM items WHERE id=?", (item_id,)).fetchone()
+            row = self.db.execute("SELECT source, model, params FROM items WHERE id=?", (item_id,)).fetchone()
         if not row:
             return None, None, None
         try:
-            images = json.loads(body.decode("utf-8")).get("images") or []
+            reply = json.loads(body.decode("utf-8"))
+            images = reply.get("images") or []
         except (ValueError, AttributeError, UnicodeDecodeError):
             return None, None, None
+        try:
+            asked = json.loads(row["params"] or "{}")
+        except ValueError:
+            asked = {}
+        clip = self._raw_clip(reply)       # mlx-serve: raw frames (+ sound), not pictures
+        if clip is not None:
+            images = [base64.b64encode(png_rgb(clip["raw"][:clip["w"] * clip["h"] * 3], clip["w"], clip["h"])).decode()]
         raws = []
         for im in images:
             if not isinstance(im, str):
@@ -1030,32 +1230,78 @@ class Broker(object):
         if not raws:
             return None, None, None
         video = self.kind_of(row["model"]) == "video"
-        out_dir = self.cfg["outputs_dir"]
+        out_dir, pre = self.cfg["outputs_dir"], ""
+        if row["source"] in (self.cfg.get("keep_forever_for") or []):
+            out_dir, pre = os.path.join(out_dir, MINE), MINE + "/"
+            os.makedirs(out_dir, exist_ok=True)
         stamp = "%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), item_id)
         full = None
-        if row["source"] in (self.cfg.get("keep_copies_for") or []):   # e.g. customer pictures: never copied
+        keep = self.cfg.get("keep_copies_for") or []
+        if "*" in keep or row["source"] in keep:   # "*" = every sender; else e.g. customer pictures: never copied
             if video:
-                folder = stamp + "-frames"
+                # a playable copy: <stamp>-video/clip.mp4, with sound when the engine sent any
+                folder = stamp + "-video"
                 os.makedirs(os.path.join(out_dir, folder), exist_ok=True)
-                for i, raw in enumerate(raws):
-                    with open(os.path.join(out_dir, folder, "f%04d.png" % (i + 1)), "wb") as f:
-                        f.write(raw)
-                full = folder + "/f0001.png"
+                mp4 = os.path.join(out_dir, folder, CLIP_NAME)
+                ff = find_ffmpeg(self.cfg.get("ffmpeg") or "")
+                if clip is not None:
+                    ok = bool(ff) and encode_mp4(ff, mp4, clip["fps"] or asked.get("fps"), raw=clip["raw"],
+                                                 w=clip["w"], h=clip["h"], audio=clip["audio"])
+                else:
+                    ok = bool(ff) and encode_mp4(ff, mp4, asked.get("fps"), pngs=raws)
+                if ok:
+                    full = pre + folder + "/" + CLIP_NAME
+                else:   # no ffmpeg or it failed: keep the frames as before, so nothing is lost
+                    self.log("item %d: no playable video made (%s); kept its frames" % (
+                        item_id, "ffmpeg not found" if not ff else "ffmpeg failed"))
+                    for i, raw in enumerate(raws):
+                        with open(os.path.join(out_dir, folder, "f%04d.png" % (i + 1)), "wb") as f:
+                            f.write(raw)
+                    full = pre + folder + "/f0001.png"
             else:
                 for i, raw in enumerate(raws):
                     name = "%s%s.png" % (stamp, "" if i == 0 else "-%d" % i)
                     with open(os.path.join(out_dir, name), "wb") as f:
                         f.write(raw)
-                    full = full or name
+                    full = full or pre + name
         thumb = self.make_thumb(raws[0], out_dir, stamp + "-thumb", int(self.cfg.get("thumb_px") or 256))
-        return full, thumb, (len(raws) if video else None)
+        frames = clip["n"] if clip is not None else len(raws)
+        return full, (pre + thumb if thumb else None), (frames if video else None)
+
+    @staticmethod
+    def _raw_clip(reply):
+        """-> {raw, w, h, n, fps, audio} for an mlx-serve clip reply ("data" = base64 raw RGB frames), else None."""
+        if not isinstance(reply, dict) or reply.get("images") or not isinstance(reply.get("data"), str) \
+                or reply.get("format") not in RAW_FORMATS:
+            return None
+        try:
+            w, h = int(reply.get("width")), int(reply.get("height"))
+            raw = base64.b64decode(reply["data"])
+        except (TypeError, ValueError):
+            return None
+        px = w * h * 3
+        if w <= 0 or h <= 0 or not raw or len(raw) % px:
+            return None
+        audio = None
+        fmt = AUDIO_FORMATS.get(reply.get("audio_format"))
+        if fmt and isinstance(reply.get("audio_data"), str):
+            try:
+                audio = (base64.b64decode(reply["audio_data"]), fmt, int(reply.get("audio_sample_rate") or 0),
+                         int(reply.get("audio_channels") or 0))
+            except (TypeError, ValueError):
+                audio = None
+            if audio and (not audio[0] or audio[2] <= 0 or audio[3] <= 0):
+                audio = None
+        return {"raw": raw, "w": w, "h": h, "n": len(raw) // px, "fps": reply.get("fps"), "audio": audio}
 
     # -- history clearing -------------------------------------------------------------------------
     def _remove_output(self, name):
         """Delete one stored file (or a video's frames folder) inside outputs_dir; never anything outside it."""
-        if not name or not FILE_RE.match(name) or ".." in name:
+        if not name or not FILE_RE.match(name) or ".." in name or name == MINE:
             return
         base = os.path.realpath(self.cfg["outputs_dir"])
+        if name.startswith(MINE + "/"):   # a kept-forever file: same rules, one folder down
+            base, name = os.path.join(base, MINE), name[len(MINE) + 1:]
         target = os.path.realpath(os.path.join(base, name.split("/")[0]))
         if os.path.dirname(target) != base:
             return
@@ -1069,13 +1315,25 @@ class Broker(object):
         except OSError as e:
             self.log("could not delete %s: %s" % (name, type(e).__name__))
 
-    def clear_history(self, older_than=None):
+    CLEAR_SCOPES = ("all", "mine", "others")
+
+    def clear_history(self, older_than=None, scope="all"):
         """Delete finished jobs (done, failed, canceled, abandoned, orphaned) and their thumbnails and
-        copies; older_than (epoch seconds) limits it to jobs finished before then. Queued and running jobs
-        are never touched. -> number of jobs deleted."""
+        copies; older_than (epoch seconds) limits it to jobs finished before then. scope: all | mine (the
+        keep_forever_for sources: the page form) | others (everyone else). Queued and running jobs are
+        never touched. -> number of jobs deleted."""
+        if scope not in self.CLEAR_SCOPES:
+            raise ValueError("scope must be one of %s" % ", ".join(self.CLEAR_SCOPES))
         with self.lock:
             sql = "SELECT id, output, thumb FROM items WHERE state IN (%s)" % ",".join("?" * len(TERMINAL))
             args = list(TERMINAL)
+            kf = list(self.cfg.get("keep_forever_for") or [])
+            if scope != "all":
+                if kf:
+                    sql += " AND source %s (%s)" % ("IN" if scope == "mine" else "NOT IN", ",".join("?" * len(kf)))
+                    args += kf
+                elif scope == "mine":
+                    return 0
             if older_than is not None:
                 sql += " AND COALESCE(finished, created) < ?"
                 args.append(older_than)
@@ -1085,6 +1343,52 @@ class Broker(object):
                 self._remove_output(r["thumb"])
                 self.db.execute("DELETE FROM items WHERE id=?", (r["id"],))
             return len(rows)
+
+    def gallery(self, scope="all", seat="", group="", limit=500, kind=""):
+        """Stored pictures, newest first, for the gallery page: no prompts, only who/what/when and the
+        file links. kind: "" (both) | "image" | "video" (a stored clip or its frames).
+        -> {"items": [...], "seats": [...], "groups": [...], "keep_forever_for": [...]}"""
+        if scope not in self.CLEAR_SCOPES:
+            raise ValueError("scope must be one of %s" % ", ".join(self.CLEAR_SCOPES))
+        if kind not in ("", "image", "video"):
+            raise ValueError("kind must be image or video")
+        limit = max(1, min(int(limit), 5000))
+        kf = list(self.cfg.get("keep_forever_for") or [])
+        sql = "SELECT * FROM items WHERE state='done' AND (output IS NOT NULL OR thumb IS NOT NULL)"
+        args = []
+        if scope != "all" and kf:
+            sql += " AND source %s (%s)" % ("IN" if scope == "mine" else "NOT IN", ",".join("?" * len(kf)))
+            args += kf
+        elif scope == "mine":
+            sql += " AND 0"
+        if seat:
+            sql += " AND seat=?"
+            args.append(seat)
+        if group:
+            sql += " AND grp=?"
+            args.append(group)
+        is_video = "(output LIKE '%.mp4' OR frames IS NOT NULL)"
+        if kind == "video":
+            sql += " AND " + is_video
+        elif kind == "image":
+            sql += " AND NOT " + is_video
+        with self.lock:
+            rows = self.db.execute(sql + " ORDER BY finished DESC LIMIT ?", args + [limit]).fetchall()
+            seats = [r[0] for r in self.db.execute(
+                "SELECT DISTINCT seat FROM items WHERE state='done' AND seat IS NOT NULL AND seat!='' ORDER BY seat")]
+            groups = [r[0] for r in self.db.execute(
+                "SELECT DISTINCT grp FROM items WHERE state='done' AND grp IS NOT NULL AND grp!='' ORDER BY grp")]
+        items = []
+        for r in rows:
+            items.append({
+                "id": r["id"], "finished": r["finished"], "source": r["source"], "seat": r["seat"] or "",
+                "group": r["grp"] or "", "model": r["run_model"] or r["model"], "width": r["width"], "height": r["height"],
+                "mine": r["source"] in kf, "frames": r["frames"],
+                "thumb": ("/renderpool/img/" + (r["thumb"] or r["output"]))
+                         if (r["thumb"] or (r["output"] and not r["output"].endswith(".mp4"))) else None,
+                "full": ("/renderpool/img/" + r["output"]) if r["output"] else None,
+                "video": bool(r["output"] and r["output"].endswith(".mp4"))})
+        return {"items": items, "seats": seats, "groups": groups, "keep_forever_for": kf}
 
     def trim_pool_log(self, now=None):
         """Drop pool-log lines older than pool_log_keep_days (rewritten via a temp file + rename). -> lines dropped."""
@@ -1110,7 +1414,7 @@ class Broker(object):
             self.log("pool log trim failed: %r" % e)
         days = float(self.cfg.get("history_keep_days") or 0)
         if days > 0 and not self.stopping:
-            n = self.clear_history(time.time() - days * 86400)
+            n = self.clear_history(time.time() - days * 86400, scope="others")   # form pictures are kept
             if n:
                 self.log("autoclear: deleted %d finished job(s) older than %g days" % (n, days))
 
@@ -1201,6 +1505,7 @@ class Broker(object):
             else:
                 b.models = models
                 b.models_error = ""
+                self.clear_licensed(models)
             b.models_checked = time.time()
             self.wake.notify_all()
 
@@ -1252,8 +1557,8 @@ class Broker(object):
         with self.lock:
             if not self.stopping:
                 self.db.execute("UPDATE items SET resp_body=NULL, resp_status=NULL, resp_ctype=NULL "
-                                "WHERE resp_body IS NOT NULL AND finished<?",
-                                (time.time() - float(self.cfg["key_replay_s"]),))
+                                "WHERE resp_body IS NOT NULL AND finished<?-COALESCE(keep_s, ?)",
+                                (time.time(), float(self.cfg["key_replay_s"])))
 
     def _monitor(self):
         last_purge = 0.0
@@ -1532,6 +1837,10 @@ class Broker(object):
             return 200, {"ok": True, "box": b.name, "pools": dict(b.rec["pools"])}
         if verb in ("box-add", "box-edit"):
             return self._box_save(verb, a)
+        if verb == "box-order":
+            return self._box_order(a.get("names"))
+        if verb == "box-rename":
+            return self._box_rename(a.get("name"), a.get("new_name"))
         if verb == "box-remove":
             b = self.box(a["name"])
             bad = self._invalid_named(a["name"])
@@ -1556,10 +1865,58 @@ class Broker(object):
         if verb == "settings":
             return self._settings(a)
         if verb == "clear-history":
-            return 200, {"ok": True, "deleted": self.clear_history()}
+            try:
+                return 200, {"ok": True, "deleted": self.clear_history(scope=a.get("scope") or "all")}
+            except ValueError as e:
+                return 400, {"error": str(e)}
         return 404, {"error": "unknown verb %r" % verb}
 
+    def _box_order(self, names):
+        """Put the boxes in the order the Engines page was dragged into. Every box once, nothing else."""
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return 400, {"error": "names must be a list of box names"}
+        have = [b.name for b in self.boxes]
+        if sorted(names) != sorted(have):
+            return 400, {"error": "the order must name every box exactly once: %s" % ", ".join(have)}
+        self.boxes.sort(key=lambda b: names.index(b.name))
+        self._save_boxes()
+        return 200, {"ok": True, "order": names}
+
+    def _box_rename(self, name, new):
+        """Rename a box when it is idle: queued jobs pinned to it and group affinity follow it."""
+        b = self.box(name) if isinstance(name, str) else None
+        if b is None:
+            return 404, {"error": "unknown box %r" % name}
+        new = new.strip() if isinstance(new, str) else ""
+        if new == b.name:
+            return 200, {"ok": True, "box": new}
+        rec = dict(b.rec, name=new)
+        errs = [e for e in boxlib.validate(rec, ENGINE_NAMES, self.cleared) if "name" in e.lower()]
+        if not new or errs:
+            return 400, {"error": "not renamed: " + ("; ".join(errs) or "the new name is empty")}
+        if self.box(new) is not None or self._invalid_named(new) is not None:
+            return 400, {"error": "not renamed: a box named %s already exists" % new}
+        if b.current is not None:
+            return 409, {"error": "box %s is running item %d; rename it when it is idle" % (b.name, b.current)}
+        old = b.name
+        b.rec = rec
+        self.db.execute("UPDATE items SET pin=? WHERE pin=? AND state='queued'", (new, old))
+        self.db.commit()
+        for g, n in list(self.group_backend.items()):
+            if n == old:
+                self.group_backend[g] = new
+        pt = self.cfg.get("prompt_test")
+        if isinstance(pt, dict) and pt.get("box") == old:
+            pt["box"] = new
+        self._save_boxes()
+        self.log("box %s renamed to %s by %s" % (old, new, getattr(self, "_who", "") or "?"))
+        return 200, {"ok": True, "box": new, "was": old}
+
     def _box_save(self, verb, a):
+        if verb == "box-edit" and isinstance(a, dict) and "machine" not in a and isinstance(a.get("name"), str):
+            old = self.box(a["name"])   # the page's form has no machine field: an edit keeps the stored one
+            if old is not None and old.rec.get("machine"):
+                a = dict(a, machine=old.rec["machine"])
         rec = boxlib.normalize(a)
         errs = boxlib.validate(rec, ENGINE_NAMES, self.cleared)
         existing = self.box(rec.get("name")) if isinstance(rec.get("name"), str) else None
@@ -1683,7 +2040,8 @@ class Broker(object):
             "group_paused": bool(r["grp"]) and r["grp"] in paused_groups, "pin": r["pin"], "backend": r["backend"],
             "created": r["created"], "started": r["started"], "finished": r["finished"],
             "attempts": r["attempts"], "http_status": r["http_status"], "error": r["error"],
-            "thumb": ("/renderpool/img/" + (r["thumb"] or r["output"])) if (r["thumb"] or r["output"]) else None,
+            "thumb": ("/renderpool/img/" + (r["thumb"] or r["output"]))
+                     if (r["thumb"] or (r["output"] and not r["output"].endswith(".mp4"))) else None,
             "full": ("/renderpool/img/" + r["output"]) if r["output"] else None,
             "frames": r["frames"],
         }
@@ -1734,6 +2092,7 @@ class Broker(object):
                 "cleared_models": [dict(m) for m in self.cfg["cleared_models"]],
                 "default_model": self.cfg["default_model"],
                 "history_keep_days": self.cfg["history_keep_days"],
+                "keep_forever_for": list(self.cfg.get("keep_forever_for") or []),
                 "settings": self.settings(), "settings_saved_to": self.cfg.get("_config_path"),
                 "test_sources": list(self.cfg["test_sources"]),
                 "test_models": roles["test"], "unknown_models": roles["unknown"],
@@ -1919,18 +2278,42 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             except OSError:
                 return self._send(500, {"error": "static/index.html missing"})
+        if path == "/renderpool/api/gallery":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                return self._send(200, broker.gallery(**{k: q[k][0] for k in ("scope", "seat", "group", "limit", "kind") if k in q}))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+        if path in ("/renderpool/gallery", "/renderpool/gallery/"):
+            try:
+                with open(os.path.join(HERE, "static", "gallery.html"), "rb") as f:
+                    return self._send(200, f.read(), "text/html; charset=utf-8")
+            except OSError:
+                return self._send(500, {"error": "static/gallery.html missing"})
         if path == "/renderpool/api/boxes":
             return self._send(200, broker.boxes_detail())
         if path in ("/renderpool/api/state", "/renderpool/api/list", "/renderpool/api/status"):
             return self._send(200, broker.state())
         if path.startswith("/renderpool/img/"):
             name = urllib.parse.unquote(path[len("/renderpool/img/"):])
-            ctype = {".png": "image/png", ".jpg": "image/jpeg"}.get(os.path.splitext(name)[1])
+            ctype = {".png": "image/png", ".jpg": "image/jpeg", ".mp4": "video/mp4"}.get(os.path.splitext(name)[1])
             base = os.path.realpath(broker.cfg["outputs_dir"])
             full = os.path.realpath(os.path.join(base, name))
             if (not ctype or not FILE_RE.match(name) or ".." in name or name.startswith(".")
                     or not full.startswith(base + os.sep) or not os.path.isfile(full)):
                 return self._send(404, {"error": "no such image"})
+            if ctype == "video/mp4":
+                # browsers (Safari always) fetch a video in byte ranges and will not play it without them
+                size = os.path.getsize(full)
+                rng = parse_range(self.headers.get("Range"), size)
+                if rng == "bad":
+                    return self._send(416, b"", ctype, {"Content-Range": "bytes */%d" % size, "Accept-Ranges": "bytes"})
+                with open(full, "rb") as f:
+                    if rng is None:
+                        return self._send(200, f.read(), ctype, {"Accept-Ranges": "bytes"})
+                    f.seek(rng[0])
+                    return self._send(206, f.read(rng[1] - rng[0] + 1), ctype,
+                                      {"Content-Range": "bytes %d-%d/%d" % (rng[0], rng[1], size), "Accept-Ranges": "bytes"})
             with open(full, "rb") as f:
                 return self._send(200, f.read(), ctype)
         return self._send(404, {"error": "not found"})
@@ -1955,7 +2338,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(411, {"error": "Content-Length required"})
         if path == "/renderpool/api/login":
             return self._login(data)
-        if path in ("/sdapi/v1/txt2img", "/sdapi/v1/img2img"):
+        if path in ("/sdapi/v1/txt2img", "/sdapi/v1/img2img", "/v1/video/generations"):
             h = self.headers
             try:
                 max_wait = float(h.get("X-RenderPool-Max-Wait") or broker.cfg["default_max_wait_s"])
@@ -1965,7 +2348,15 @@ class Handler(BaseHTTPRequestHandler):
                 priority = parse_priority(h.get("X-RenderPool-Priority"))
             except ValueError:
                 return self._send(400, {"error": "X-RenderPool-Priority must be high, normal, low or -9..9"})
-            kind, val = broker.api_submit(path.rsplit("/", 1)[1], data,
+            endpoint = "video" if path == "/v1/video/generations" else path.rsplit("/", 1)[1]
+            if "respond-async" in (h.get("Prefer") or "").lower():     # queue now, collect later
+                res = broker.api_submit_async(endpoint, data,
+                                              source=(h.get("X-RenderPool-Source") or "api").strip().lower(),
+                                              group=h.get("X-RenderPool-Group") or "", label=h.get("X-RenderPool-Label") or "",
+                                              pin=h.get("X-RenderPool-Backend") or "", key=(h.get("X-RenderPool-Key") or "").strip(),
+                                              seat=clean_seat(h.get("X-RenderPool-Seat")), priority=priority)
+                return self._send(res[0], res[2], res[1], res[3])
+            kind, val = broker.api_submit(endpoint, data,
                                           source=(h.get("X-RenderPool-Source") or "api").strip().lower(),
                                           group=h.get("X-RenderPool-Group") or "", label=h.get("X-RenderPool-Label") or "",
                                           pin=h.get("X-RenderPool-Backend") or "", key=(h.get("X-RenderPool-Key") or "").strip(),

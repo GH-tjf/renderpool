@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 
 import flatbuffers  # noqa: E402
 import numpy as np  # noqa: E402
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageOps  # noqa: E402
 
 # --------------------------------------------------------------------------------------------
 # Protocol constants
@@ -48,11 +48,18 @@ CCV_TENSOR_CPU_MEMORY = 0x1
 CCV_TENSOR_FORMAT_NHWC = 0x02
 CCV_16F = 0x20000
 CCV_32F = 0x04000
+CCV_8U = 0x01000
+CCV_TENSOR_FORMAT_NCHW = 0x01
+# Draw Things mask byte (low 3 bits), LocalImageGenerator.swift: 3 = keep the pixel, 2 = repaint it at
+# `strength`, 1 = transparent/erased (regenerate regardless), 0 = unset.
+MASK_KEEP = 3
+MASK_REPAINT = 2
 FPZIP_ID = 1012247
 
 # config.fbs table GenerationConfiguration: slot = field position (deprecated fields keep their slot).
 SLOT = dict(id=0, start_width=1, start_height=2, seed=3, steps=4, guidance_scale=5, strength=6,
-            model=7, sampler=8, batch_count=9, batch_size=10, shift=49,
+            model=7, sampler=8, batch_count=9, batch_size=10, mask_blur=21, fps_id=42,
+            num_frames=46, shift=49,
             resolution_dependent_shift=71)
 NUM_SLOTS = 92  # GenerationConfiguration has 92 fields (id .. sol_attention_tau)
 
@@ -70,7 +77,7 @@ IMAGE_KEYS = ("init_images", "moodboard_images", "mask")
 HANDLED = {"prompt", "negative_prompt", "model", "width", "height", "steps", "seed",
            "guidance_scale", "cfg_scale", "strength", "denoising_strength", "batch_size",
            "batch_count", "n_iter", "sampler", "sampler_name", "shift", "init_images",
-           "moodboard_images"}
+           "moodboard_images", "mask", "mask_blur", "inpainting_mask_invert", "num_frames", "fps"}
 DEFAULTS = dict(width=512, height=512, steps=20, guidance_scale=7.0, img2img_strength=0.75)
 MAX_SIDE = 4096
 MAX_IMAGES = 16
@@ -227,6 +234,12 @@ def translate(endpoint, body, default_sampler="DDIMTrailing", rng=None):
         else:
             notes.append("unknown sampler %r; used bridge default %s" % (str(sampler_in)[:40], sampler))
 
+    num_frames = fps = None
+    if body.get("num_frames") is not None:
+        num_frames = _int(body, "num_frames", 1, 1, 201)
+    if body.get("fps") is not None:
+        fps = _int(body, "fps", 16, 1, 30)
+
     shift = None
     if body.get("shift") is not None:
         shift = _float(body, "shift", 0.0, 100.0)
@@ -247,6 +260,19 @@ def translate(endpoint, body, default_sampler="DDIMTrailing", rng=None):
         mood = [decode_image(x, "init_images[%d]" % i) for i, x in enumerate(init[1:], 1)]
     elif init:
         ignored.append("init_images")
+    mask, mask_blur = None, None
+    if body.get("mask") not in (None, ""):
+        if endpoint != "img2img":
+            ignored.append("mask")
+        else:
+            mask = decode_image(body["mask"], "mask").convert("L")
+            if body.get("inpainting_mask_invert") not in (None, 0, False, "0"):
+                mask = ImageOps.invert(mask)
+                notes.append("mask inverted (inpainting_mask_invert): black areas are repainted")
+            if body.get("mask_blur") is not None:
+                mask_blur = _float(body, "mask_blur", 0.0, 256.0)
+    if mask is None:
+        ignored.extend(k for k in ("mask_blur", "inpainting_mask_invert") if body.get(k) is not None)
     mood += [decode_image(x, "moodboard_images[%d]" % i) for i, x in enumerate(extra_mood or [])]
     if len(mood) > 8:
         raise BadRequest("at most 8 moodboard images")
@@ -258,6 +284,15 @@ def translate(endpoint, body, default_sampler="DDIMTrailing", rng=None):
     if canvas is not None and canvas.size != (rw, rh):
         notes.append("init image resized from %dx%d to %dx%d" % (canvas.size + (rw, rh)))
         canvas = canvas.resize((rw, rh), Image.BICUBIC)
+    mask_bytes = None
+    if mask is not None:
+        if mask.size != (rw, rh):
+            notes.append("mask resized from %dx%d to %dx%d" % (mask.size + (rw, rh)))
+            mask = mask.resize((rw, rh), Image.NEAREST)
+        white = np.asarray(mask, dtype=np.uint8) >= 128
+        if not white.any():
+            notes.append("mask has no white (repaint) area; the whole image is kept")
+        mask_bytes = np.where(white, MASK_REPAINT, MASK_KEEP).astype(np.uint8)
     for i, m in enumerate(mood):
         if max(m.size) > MOOD_MAX_SIDE:
             s = MOOD_MAX_SIDE / float(max(m.size))
@@ -268,7 +303,8 @@ def translate(endpoint, body, default_sampler="DDIMTrailing", rng=None):
     return dict(endpoint=endpoint, model=model, prompt=prompt, negative_prompt=negative,
                 width=width, height=height, req_width=rw, req_height=rh, steps=steps, seed=seed,
                 guidance_scale=cfg, strength=strength, batch_size=batch_size,
-                batch_count=batch_count, n_expected=batch_size * batch_count, sampler=sampler,
+                batch_count=batch_count, n_expected=batch_size * batch_count * (num_frames or 1),
+                sampler=sampler, num_frames=num_frames, fps=fps, mask=mask_bytes, mask_blur=mask_blur,
                 shift=shift, canvas=canvas, moodboard=mood, ignored=sorted(set(ignored)),
                 notes=notes, defaults_used=defaults_used, parameters=parameters)
 
@@ -288,6 +324,12 @@ def build_config(plan):
     b.PrependInt8Slot(SLOT["sampler"], SAMPLER_VALUE[plan["sampler"]], -1)
     b.PrependUint32Slot(SLOT["batch_count"], plan["batch_count"], 0)
     b.PrependUint32Slot(SLOT["batch_size"], plan["batch_size"], 0)
+    if plan.get("num_frames") is not None:
+        b.PrependUint32Slot(SLOT["num_frames"], plan["num_frames"], 0)
+    if plan.get("fps") is not None:
+        b.PrependUint32Slot(SLOT["fps_id"], plan["fps"], 0)
+    if plan.get("mask_blur") is not None:
+        b.PrependFloat32Slot(SLOT["mask_blur"], plan["mask_blur"], -1.0)
     if plan.get("shift") is not None:
         b.PrependFloat32Slot(SLOT["shift"], plan["shift"], -1.0)
         b.PrependBoolSlot(SLOT["resolution_dependent_shift"], False, True)
@@ -302,6 +344,13 @@ def image_to_tensor(img):
     header = struct.pack("<9I", 0, CCV_TENSOR_CPU_MEMORY, CCV_TENSOR_FORMAT_NHWC, CCV_16F,
                          0, 1, h, w, 3) + b"\x00" * (68 - 36)
     return header + arr.astype("<f2").tobytes()
+
+
+def mask_to_tensor(mask):
+    """uint8 HxW Draw Things mask bytes -> raw (uncompressed) ccv tensor, 2-D NCHW like the app's .NC(h, w)."""
+    h, w = mask.shape
+    header = struct.pack("<9I", 0, CCV_TENSOR_CPU_MEMORY, CCV_TENSOR_FORMAT_NCHW, CCV_8U, 0, h, w, 0, 0)
+    return header.ljust(68, b"\0") + np.ascontiguousarray(mask, dtype=np.uint8).tobytes()
 
 
 def tensor_to_images(data):
@@ -387,9 +436,12 @@ def make_stub(addr, tls=True):
 
 class Bridge(object):
     def __init__(self, stub, pb, timeout_s=1200.0, probe_timeout_s=5.0, default_sampler="DDIMTrailing",
-                 clock=time.monotonic, stall_s=120.0):
+                 clock=time.monotonic, stall_s=120.0, video_stall_s=900.0):
         self.stub, self.pb = stub, pb
         self.stall_s = float(stall_s)
+        # A video's final decode (all frames at once) sends no stream message: 121 frames at 1280x704 stayed
+        # silent > 120 s and the image stall cut killed a healthy job. Videos get this window instead.
+        self.video_stall_s = float(video_stall_s)
         self.timeout_s, self.probe_timeout_s = float(timeout_s), float(probe_timeout_s)
         self.default_sampler = default_sampler
         self.clock = clock
@@ -472,7 +524,8 @@ class Bridge(object):
         info = dict(model=plan["model"], seed=plan["seed"], width=plan["width"], height=plan["height"],
                     steps=plan["steps"], guidance_scale=plan["guidance_scale"],
                     strength=plan["strength"], sampler=plan["sampler"], batch_size=plan["batch_size"],
-                    batch_count=plan["batch_count"], shift=plan["shift"],
+                    batch_count=plan["batch_count"], shift=plan["shift"], num_frames=plan["num_frames"],
+                    fps=plan["fps"], mask=plan["mask"] is not None,
                     moodboard_images=len(plan["moodboard"]), ignored=plan["ignored"],
                     defaults_used=plan["defaults_used"], notes=notes, engine="draw-things-grpc via dt-grpc-bridge")
         return 200, {"images": [png_b64(im) for im in images], "parameters": plan["parameters"],
@@ -488,26 +541,31 @@ class Bridge(object):
                                         device=pb.LAPTOP, chunked=False)
         if plan["canvas"] is not None:
             req.image = image_to_tensor(plan["canvas"])
+        if plan.get("mask") is not None:
+            req.mask = mask_to_tensor(plan["mask"])
         if plan["moodboard"]:
             req.hints.append(pb.HintProto(hintType="shuffle", tensors=[
                 pb.TensorAndWeight(tensor=image_to_tensor(m), weight=1.0) for m in plan["moodboard"]]))
         # Draw Things streams a message per step. If it goes silent (the app can sit idle
         # with the request open), cancel after stall_s and answer 503 + X-Box-Down so the pool moves the job elsewhere
         # instead of waiting out the whole deadline.
+        stall_s = self.stall_s
+        if stall_s > 0 and (plan.get("num_frames") or 1) > 1:
+            stall_s = max(stall_s, self.video_stall_s)
         call = self.stub.GenerateImage(req, timeout=timeout)
         last = [time.monotonic()]
         stalled, done = threading.Event(), threading.Event()
 
         def watch():
-            while not done.wait(min(1.0, self.stall_s / 4.0)):
-                if time.monotonic() - last[0] > self.stall_s:
+            while not done.wait(min(1.0, stall_s / 4.0)):
+                if time.monotonic() - last[0] > stall_s:
                     stalled.set()
                     cancel = getattr(call, "cancel", None)
                     if cancel:
                         cancel()
                     return
 
-        if self.stall_s > 0:
+        if stall_s > 0:
             threading.Thread(target=watch, daemon=True).start()
         got = []
         try:
@@ -517,12 +575,12 @@ class Bridge(object):
                     got.extend(resp.generatedImages)
         except Exception:
             if stalled.is_set():
-                raise GrpcFail(503, "Draw Things went silent for %gs mid-job; request dropped" % self.stall_s)
+                raise GrpcFail(503, "Draw Things went silent for %gs mid-job; request dropped" % stall_s)
             raise
         finally:
             done.set()
         if stalled.is_set():
-            raise GrpcFail(503, "Draw Things went silent for %gs mid-job; request dropped" % self.stall_s)
+            raise GrpcFail(503, "Draw Things went silent for %gs mid-job; request dropped" % stall_s)
         return got
 
 
@@ -629,7 +687,8 @@ def serve():
                             timeout_s=float(os.environ.get("DT_BRIDGE_TIMEOUT_S", "1200")),
                             probe_timeout_s=float(os.environ.get("DT_BRIDGE_PROBE_TIMEOUT_S", "5")),
                             default_sampler=default_sampler,
-                            stall_s=float(os.environ.get("DT_BRIDGE_STALL_S", "120")))
+                            stall_s=float(os.environ.get("DT_BRIDGE_STALL_S", "120")),
+                            video_stall_s=float(os.environ.get("DT_BRIDGE_VIDEO_STALL_S", "900")))
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     httpd.daemon_threads = True
     LOG.info("start listen=127.0.0.1:%d grpc=%s tls=%s", port, addr, tls)

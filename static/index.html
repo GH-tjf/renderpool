@@ -94,6 +94,7 @@ form.grid .checks label { display: flex; gap: 4px; align-items: center; color: v
 .errs { color: var(--bad); font-size: 13px; margin: 0; padding-left: 18px; }
 .hist { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); padding-bottom: 6px; }
 .hist .h { font-size: 12px; min-width: 0; }
+.hist .hm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
 .hist img, .hist .ph { width: 150px; height: 112px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); background: var(--chip); display: block;
   transition: transform .15s ease, box-shadow .15s ease; }
 .hist a.pic:hover img { transform: translateY(-2px) scale(1.03); box-shadow: 0 8px 22px rgba(109, 74, 255, .35); }
@@ -105,9 +106,14 @@ form.grid .hint { font-size: 11px; color: var(--muted); font-weight: normal; }
 form.grid label[hidden] { display: none; }
 h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px; }
 .boxcard { border: 1px solid var(--line); border-radius: 8px; padding: 10px; display: grid; gap: 6px; }
-.boxlist { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+.boxlist { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.boxcard .handle { cursor: grab; color: var(--muted); padding: 0 6px; user-select: none; font-size: 18px; line-height: 1; }
+.boxcard.dragging { opacity: .4; }
+.boxcard.over { outline: 2px dashed var(--line); }
+.boxcard .mv { padding: 0 6px; }
 .models { display: flex; flex-wrap: wrap; gap: 4px; }
 .models .nc { opacity: .45; text-decoration: line-through; }
+.colorkey { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin-bottom: 8px; }
 #err { color: var(--bad); }
 @media (max-width: 560px) {
   header { padding: 8px 12px; }
@@ -119,6 +125,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
   form.grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .boxlist { grid-template-columns: minmax(0, 1fr); }
 }
+#histPrompt { position: sticky; bottom: 8px; z-index: 3; max-height: 40vh; overflow: auto; background: var(--panel); box-shadow: var(--glow); }
 </style>
 </head>
 <body>
@@ -126,8 +133,9 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
   <h1><span class="logo" aria-hidden="true"></span><span class="brand">RenderPool</span> <span class="muted small sub">one queue for all your image machines <span id="ver"></span></span></h1>
   <div class="tabs" role="tablist">
     <button id="tab-pools" role="tab" aria-selected="true">Pools</button>
-    <button id="tab-boxes" role="tab" aria-selected="false">Boxes</button>
+    <button id="tab-boxes" role="tab" aria-selected="false">Engines</button>
     <button id="tab-settings" role="tab" aria-selected="false">Settings</button>
+    <button id="tab-gallery" role="tab" aria-selected="false" title="every stored picture and video, with filters">Gallery</button>
   </div>
   <div class="row">
     <span id="gstate" class="status"></span>
@@ -169,7 +177,9 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
         <div class="wide row"><button class="primary" type="submit">Add to queue</button><span id="newmsg" class="muted small"></span></div>
       </form>
     </section>
-    <section><h2>History <span class="muted" id="hcount"></span><span class="act"><button id="clearHist" class="danger" title="delete every finished job and its pictures">Clear history</button></span></h2>
+    <section><h2>History <span class="muted" id="hcount"></span><span class="act"><a href="/renderpool/gallery" title="every stored picture and video, with filters: mine, by seat, by project">Gallery</a>
+        <select id="clearScope" title="which finished jobs and pictures Clear history deletes"><option value="others">API pictures</option><option value="mine">My form pictures</option><option value="all">Everything</option></select>
+        <button id="clearHist" class="danger" title="delete the chosen finished jobs and their pictures">Clear history</button></span></h2>
       <div class="small muted" id="histNote"></div>
       <div id="history" class="hist"></div>
       <div id="histPrompt" class="ptext" hidden></div></section>
@@ -177,22 +187,27 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
 
   <div id="boxes" class="view" hidden>
     <section>
-      <h2>Boxes</h2>
+      <h2>Engines</h2>
+      <div class="colorkey small muted">Drag an engine by ⠿ (or use ▲ ▼) to put engines in any order. One machine can run several engines (e.g. Draw Things and ComfyUI); engines with the same Machine take one job at a time between them. Model colors:
+        <span class="chip">white = cleared, runs for anyone</span>
+        <span class="chip test">yellow = TEST only, runs from this page</span>
+        <span class="models"><span class="chip nc">faded = helper file (text encoder, VAE, upscaler, LoRA), never runs alone</span></span></div>
       <div id="boxlist" class="boxlist"></div>
     </section>
     <section>
-      <h2 id="boxformTitle">Add a box</h2>
+      <h2 id="boxformTitle">Add an engine</h2>
       <form id="boxf" class="grid" autocomplete="off">
         <label>Name<input name="name" required maxlength="32" pattern="[A-Za-z0-9_\-]{1,32}"></label>
+        <label>Machine (same name = one job at a time)<input name="machine" maxlength="32" pattern="[A-Za-z0-9_\-]{0,32}" placeholder="e.g. gpu-box"></label>
         <label>Where<select name="where"><option value="local">this machine</option><option value="ssh">over ssh</option></select></label>
         <label>ssh host (user@host)<input name="ssh_host" placeholder="user@laptop.local"></label>
         <label>ssh key (file in ~/.ssh)<input name="ssh_key" placeholder="id_ed25519"></label>
-        <label>Engine port on the box<input name="remote_port" type="number" min="1" max="65535" value="7860"></label>
+        <label>Engine port on that machine<input name="remote_port" type="number" min="1" max="65535" value="7860"></label>
         <label>Local port (unique)<input name="local_port" type="number" min="1" max="65535" required></label>
         <label>gRPC bridge port (0 = plain HTTP)<input name="api_port" type="number" min="0" max="65535" value="0"></label>
         <label>Engine<select name="engine" id="engineSel"></select></label>
         <label>App<select name="app"><option value="drawthings">Draw Things</option><option value="other">another A1111-style app</option></select></label>
-        <label>Note<input name="note" maxlength="60" placeholder="optional, e.g. Forge · RTX 4090" title="shown under the box name"></label>
+        <label>Note<input name="note" maxlength="60" placeholder="optional, e.g. Forge · RTX 4090" title="shown under the engine name"></label>
         <label>OS<select name="os"><option value="macos">macOS</option><option value="windows">Windows</option><option value="linux">Linux</option></select></label>
         <label>Seconds per picture (first guess)<input name="speed_rank" type="number" min="0.1" step="0.1" value="60"></label>
         <div class="wide checks">
@@ -208,7 +223,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
           <textarea name="model_map" rows="2" placeholder="flux_2_klein_4b_q6p.ckpt = flux-2-klein-4b-Q6_K.gguf"></textarea></label>
         <ul id="boxerrs" class="errs wide"></ul>
         <div class="wide row">
-          <button class="primary" type="submit" id="boxSave">Add box</button>
+          <button class="primary" type="submit" id="boxSave">Add engine</button>
           <button type="button" id="boxCancel">Clear form</button>
           <span id="boxmsg" class="muted small"></span>
         </div>
@@ -224,7 +239,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
         <label>Keep finished jobs for (days)<input name="history_keep_days" type="number" min="0" max="3650" step="any" required><span class="hint">older jobs and their pictures are deleted; 0 = keep forever</span></label>
         <label>Finished jobs shown<input name="history_limit" type="number" min="1" max="1000" step="1" required><span class="hint">how many the History list shows</span></label>
         <label>Keep pool log for (days)<input name="pool_log_keep_days" type="number" min="0" max="3650" step="any" required><span class="hint">older pool-change lines are trimmed; 0 = keep forever</span></label>
-        <label>Longest wait for a free box (seconds)<input name="default_max_wait_s" type="number" min="60" max="86400" step="1" required><span class="hint">a request with no wait of its own gives up after this (1800 = 30 min)</span></label>
+        <label>Longest wait for a free engine (seconds)<input name="default_max_wait_s" type="number" min="60" max="86400" step="1" required><span class="hint">a request with no wait of its own gives up after this (1800 = 30 min)</span></label>
         <label class="wide">Keep full-size copies for<input name="keep_copies_for" type="text"><span class="hint">sources, separated by commas (e.g. me, gui, storyapp); others keep only a thumbnail</span></label>
         <div class="wide row">
           <button class="primary" type="submit">Save settings</button>
@@ -290,6 +305,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
   $("tab-pools").onclick = function () { show("pools"); };
   $("tab-boxes").onclick = function () { show("boxes"); };
   $("tab-settings").onclick = function () { show("settings"); };
+  $("tab-gallery").onclick = function () { location.href = "/renderpool/gallery"; };
 
   // ---- settings screen (filled when shown and after a save, never while you type)
   function fillSettings() {
@@ -326,14 +342,14 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
   }
   function renderPools() {
     var g = $("poolgrid"); g.innerHTML = "";
-    ["Box", "Image", "Video", "State"].forEach(function (h) { g.appendChild(el('<div class="hd">' + h + "</div>")); });
-    if (!S.boxes.length) { g.appendChild(el('<div class="muted cell" style="grid-column:1/-1">no boxes yet: add one on the Boxes tab</div>')); return; }
+    ["Engine", "Image", "Video", "State"].forEach(function (h) { g.appendChild(el('<div class="hd">' + h + "</div>")); });
+    if (!S.boxes.length) { g.appendChild(el('<div class="muted cell" style="grid-column:1/-1">no engines yet: add one on the Engines tab</div>')); return; }
     var byId = {}; S.running.forEach(function (it) { byId[it.id] = it; });
     (S.invalid_boxes || []).forEach(function (x) {
       g.appendChild(el('<div class="cell"><b>' + esc(x.name) + '</b></div>'));
       g.appendChild(el('<div class="cell"></div>')); g.appendChild(el('<div class="cell"></div>'));
       g.appendChild(el('<div class="cell"><span class="st needs" title="' + esc(x.errors.join("\n")) +
-        '">invalid: fix it on the Boxes tab</span></div>'));
+        '">invalid: fix it on the Engines tab</span></div>'));
     });
     S.boxes.forEach(function (b) {
       g.appendChild(el('<div class="cell"><b>' + esc(b.name) + "</b>" + osTag(b.os) + '<div class="muted small">' +
@@ -342,7 +358,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
       ["image", "video"].forEach(function (k) {
         var can = b.abilities.indexOf(k) >= 0;
         var c = el('<label class="cell"><input type="checkbox"' + (b.pools[k] ? " checked" : "") + (can ? "" : " disabled") +
-          ' title="' + (can ? k + " pool" : "this box cannot do " + k) + '"></label>');
+          ' title="' + (can ? k + " pool" : "this engine cannot do " + k) + '"></label>');
         c.querySelector("input").onchange = function (e) { api("pool", {box: b.name, kind: k, on: e.target.checked}); };
         g.appendChild(c);
       });
@@ -479,26 +495,44 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
   function renderHistory() {
     var box = $("history"), sig = JSON.stringify(S.history.map(function (it) { return [it.id, it.state, it.thumb]; }));
     $("hcount").textContent = S.history.length ? "(" + S.history.length + ")" : "";
-    $("histNote").textContent = S.history_keep_days > 0 ? "finished jobs are deleted after " + S.history_keep_days + " days" : "";
+    $("histNote").textContent = (S.history_keep_days > 0 ? "finished jobs are deleted after " + S.history_keep_days + " days" : "") +
+      ((S.keep_forever_for || []).length ? (S.history_keep_days > 0 ? "; " : "") + "your form pictures are kept until you clear them (Gallery shows them all)" : "");
     if (box.getAttribute("data-sig") === sig) return;     // unchanged: keep the loaded thumbnails
     box.setAttribute("data-sig", sig); box.innerHTML = "";
     if (!S.history.length) { box.appendChild(el('<div class="muted">nothing yet</div>')); return; }
     S.history.forEach(function (it) {
-      var video = it.kind === "video", badge = video ? '<span class="badge">▶ video' + (it.frames ? " · " + it.frames + " frames" : "") + "</span>" : "";
-      var img = it.thumb ? '<img loading="lazy" src="' + esc(it.thumb) + '" alt="">' : '<div class="ph">' + (video && it.state === "done" ? "video" : esc(it.state)) + "</div>";
-      var pic = it.full ? '<a class="pic" href="' + esc(it.full) + '" target="_blank" title="open the full ' + (video ? "first frame" : "picture") + '">' + img + badge + "</a>"
+      var video = it.kind === "video", playable = !!(it.full && /\.mp4$/.test(it.full));
+      var lost = video && it.state === "done" && !it.full && !it.thumb;   // e.g. a clip finished when no copy was kept: nothing was saved
+      var badge = video && !lost ? '<span class="badge">' + (playable ? "▶ play" : "video") + (it.frames ? " · " + it.frames + " frames" : "") + "</span>" : "";
+      var img = it.thumb ? '<img loading="lazy" src="' + esc(it.thumb) + '" alt="">'
+              : '<div class="ph"' + (lost ? ' title="RenderPool did not save this video, so there is nothing to play"' : "") + ">" +
+                (lost ? "video not kept" : video && it.state === "done" ? "video" : esc(it.state)) + "</div>";
+      var pic = it.full ? '<a class="pic" href="' + esc(it.full) + '" target="_blank" title="' + (playable ? "play the video" : "open the full " + (video ? "first frame" : "picture")) + '">' + img + badge + "</a>"
                         : it.thumb ? '<a class="pic" href="' + esc(it.thumb) + '" target="_blank" title="RenderPool keeps only this small copy for ' + esc(it.source) +
                                      ' pictures; the full picture is saved by ' + esc(it.source) + ' in its own job folder">' + img + badge + "</a>"
                         : '<div class="pic">' + img + badge + "</div>";
       box.appendChild(el('<div class="h ' + esc(it.state) + '" title="' + esc(it.label || it.prompt) + '">' + pic + "<div>#" + it.id + " " + esc(it.state) +
         (it.http_status && it.http_status !== 200 ? " " + it.http_status : "") + '</div><div class="muted">' +
         esc(it.backend || "-") + " · " + secs(it.seconds) + "</div>" +
+        histModel(it) + histWho(it) +
         (it.test ? '<div class="testflag" title="TEST ONLY - not cleared for production">TEST ONLY</div>' : "") +
         '<button class="small hp" title="show this picture&#39;s prompt below the pictures">📝 prompt</button>' + "</div>"));
       box.lastChild.querySelector(".hp").onclick = function () {
         if (histPromptId === it.id) { histPromptId = null; showHistPrompt(); return; }
         histPromptId = it.id; showHistPrompt(); loadPrompt(it.id, showHistPrompt); };
     });
+  }
+  // History rows say which model ran and who sent the job
+  function histModel(it) {
+    var f = it.run_model || it.model || "";
+    if (!f) return "";
+    var m = modelInfo(it.model || f), name = m.label || f;
+    return '<div class="hm" title="model file: ' + esc(f) + '">' + esc(name) + "</div>";
+  }
+  function histWho(it) {
+    var who = it.seat || it.source || "";
+    var parts = [who ? "by " + who : "", it.group ? "· " + it.group : ""].filter(Boolean).join(" ");
+    return parts ? '<div class="muted hm" title="' + esc("sent by " + (it.seat ? "seat " + it.seat + " via " : "") + (it.source || "?") + (it.group ? ", project " + it.group : "")) + '">' + esc(parts) + "</div>" : "";
   }
   function modelInfo(file) {
     for (var i = 0; i < S.cleared_models.length; i++) if (S.cleared_models[i].file === file) return S.cleared_models[i];
@@ -545,8 +579,12 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
   }
   $("modelSel").onchange = applyModel;
   $("clearHist").onclick = function () {
-    if (!confirm("Delete every finished job and its stored pictures? Queued and running jobs are kept.")) return;
-    api("clear-history", {}).then(function (j) { $("histNote").textContent = j.deleted != null ? "deleted " + j.deleted + " finished job(s)" : ""; });
+    var sc = $("clearScope").value;
+    var what = {others: "every finished job sent through the API, and its stored pictures",
+                mine: "EVERY picture you made with the form on this page", all: "EVERY finished job and stored picture, yours included"}[sc];
+    if (!confirm("Delete " + what + "? Queued and running jobs are kept.")) return;
+    if (sc !== "others" && !confirm("Your form pictures are otherwise kept forever. Really delete them?")) return;
+    api("clear-history", {scope: sc}).then(function (j) { $("histNote").textContent = j.deleted != null ? "deleted " + j.deleted + " finished job(s)" : (j.error || ""); });
   };
   function render() {
     $("ver").textContent = "v" + S.version;
@@ -586,7 +624,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
     var eh = B.engines.map(function (n) { return '<option value="' + esc(n) + '">' + esc(n) + "</option>"; }).join("");
     if (es.innerHTML !== eh) { var cur = es.value; es.innerHTML = eh; if (cur) es.value = cur; }
     var list = $("boxlist"); list.innerHTML = "";
-    if (!B.boxes.length) { list.appendChild(el('<div class="muted">no boxes yet</div>')); return; }
+    if (!B.boxes.length) { list.appendChild(el('<div class="muted">no engines yet</div>')); return; }
     B.boxes.forEach(function (b) {
       if (b.invalid && b.invalid.length) {
         var bad = el('<div class="boxcard"><div class="row"><b>' + esc(b.name) + '</b><span class="st needs">invalid: never used</span></div>' +
@@ -594,7 +632,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
           '<div class="row"><button data-a="edit">Edit</button><button class="danger" data-a="remove">Remove</button></div></div>');
         bad.querySelector('[data-a="edit"]').onclick = function () { fillForm(b); };
         bad.querySelector('[data-a="remove"]').onclick = function () {
-          if (!confirm("Remove box " + b.name + "?")) return;
+          if (!confirm("Remove engine " + b.name + "?")) return;
           post("box-remove", {name: b.name}).then(function () { loadBoxes(); refresh(); });
         };
         list.appendChild(bad);
@@ -613,27 +651,56 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
         : '<span class="muted small">' + (b.models_error ? "models unknown: " + esc(b.models_error) : "no models read yet") + "</span>";
       var where = b.where === "local" ? "this machine, port " + b.local_port : esc(b.ssh_host) + " (port " + b.remote_port + " via local " + b.local_port + ")";
       if (b.api_port) where += " · gRPC via bridge " + b.api_port;
-      var c = el('<div class="boxcard"><div class="row"><b>' + esc(b.name) + "</b>" + osTag(b.os) + '<span class="muted small">' + where + "</span></div>" +
+      var appName = b.engine === "mlxserve" ? "mlx-serve (video)" : b.engine === "comfyui" ? "ComfyUI (lip sync)" : b.app === "drawthings" ? "Draw Things" : "A1111-style API";
+      var c = el('<div class="boxcard" draggable="true"><div class="row"><span class="handle" title="drag to move this engine">⠿</span><b>' + esc(b.name) + "</b>" + osTag(b.os) + '<span class="muted small">' + where + "</span>" +
+        '<span style="margin-left:auto"><button class="small mv" data-a="up" title="move up">▲</button><button class="small mv" data-a="down" title="move down">▼</button></span></div>' +
         (b.note ? '<div class="small">' + esc(b.note) + "</div>" : "") +
-        '<div class="small muted">' + (b.app === "drawthings" ? "Draw Things" : "A1111-style API") + " · " + esc(b.abilities.join(" + ")) +
+        '<div class="small muted">' + appName + (b.machine ? " · on machine " + esc(b.machine) : "") + " · " + esc(b.abilities.join(" + ")) +
         (b.laptop ? " · laptop" : "") + "</div>" +
         '<div class="models">' + models + "</div>" +
         '<div class="row"><button data-a="edit">Edit</button><button class="danger" data-a="remove">Remove</button></div></div>');
       c.querySelector('[data-a="edit"]').onclick = function () { fillForm(b); };
       c.querySelector('[data-a="remove"]').onclick = function () {
-        if (!confirm("Remove box " + b.name + "?")) return;
+        if (!confirm("Remove engine " + b.name + "?")) return;
         post("box-remove", {name: b.name}).then(function (j) {
           $("boxmsg").textContent = j._status >= 400 ? j.error : "removed " + b.name; loadBoxes(); refresh(); });
+      };
+      c.setAttribute("data-name", b.name);
+      c.querySelector('[data-a="up"]').onclick = function () { moveBox(b.name, -1); };
+      c.querySelector('[data-a="down"]').onclick = function () { moveBox(b.name, 1); };
+      c.ondragstart = function (e) { dragName = b.name; c.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", b.name); };
+      c.ondragend = function () { dragName = null; c.classList.remove("dragging"); };
+      c.ondragover = function (e) { if (dragName && dragName !== b.name) { e.preventDefault(); c.classList.add("over"); } };
+      c.ondragleave = function () { c.classList.remove("over"); };
+      c.ondrop = function (e) {
+        e.preventDefault(); c.classList.remove("over");
+        if (!dragName || dragName === b.name) return;
+        var names = boxNames().filter(function (n) { return n !== dragName; }), at = names.indexOf(b.name);
+        var r = c.getBoundingClientRect();
+        names.splice(e.clientY > r.top + r.height / 2 ? at + 1 : at, 0, dragName);
+        saveOrder(names);
       };
       list.appendChild(c);
     });
   }
+  var dragName = null, editModelsDir = "";
+  function boxNames() { return B.boxes.filter(function (b) { return !(b.invalid && b.invalid.length); }).map(function (b) { return b.name; }); }
+  function moveBox(name, d) {
+    var names = boxNames(), i = names.indexOf(name), j = i + d;
+    if (i < 0 || j < 0 || j >= names.length) return;
+    names.splice(i, 1); names.splice(j, 0, name);
+    saveOrder(names);
+  }
+  function saveOrder(names) {
+    post("box-order", {names: names}).then(function (j) {
+      $("boxmsg").textContent = j._status >= 400 ? j.error : "engine order saved"; loadBoxes(); refresh(); });
+  }
   function fillForm(b) {
     var f = $("boxf");
     editName = b ? b.name : null;
-    $("boxformTitle").textContent = b ? "Edit box " + b.name : "Add a box";
-    $("boxSave").textContent = b ? "Save box" : "Add box";
-    f.name.value = b ? b.name : ""; f.name.readOnly = !!b;
+    $("boxformTitle").textContent = b ? "Edit engine " + b.name : "Add an engine";
+    $("boxSave").textContent = b ? "Save engine" : "Add engine";
+    f.name.value = b ? b.name : ""; f.name.readOnly = false;
     f.where.value = b ? b.where : "local";
     f.ssh_host.value = b ? b.ssh_host : ""; f.ssh_key.value = b ? b.ssh_key : "";
     f.remote_port.value = b ? b.remote_port : 7860; f.local_port.value = b ? b.local_port : ""; f.api_port.value = b ? (b.api_port || 0) : 0;
@@ -641,6 +708,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
     f.app.value = b ? b.app : "drawthings"; f.os.value = b ? b.os : "macos";
     f.speed_rank.value = b ? b.speed_rank : 60;
     f.note.value = b ? (b.note || "") : "";
+    f.machine.value = b ? (b.machine || "") : ""; editModelsDir = b ? (b.models_dir || "") : "";
     var abil = (b && Array.isArray(b.abilities)) ? b.abilities : ["image"], pools = (b && b.pools) || {}, mm = (b && b.model_map) || {};
     f.ab_image.checked = abil.indexOf("image") >= 0;
     f.ab_video.checked = abil.indexOf("video") >= 0;
@@ -664,17 +732,24 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
     var rec = {name: f.name.value.trim(), where: f.where.value, ssh_host: f.ssh_host.value.trim(), ssh_key: f.ssh_key.value.trim(),
       remote_port: parseInt(f.remote_port.value, 10), local_port: parseInt(f.local_port.value, 10), api_port: parseInt(f.api_port.value, 10) || 0, engine: f.engine.value,
       app: f.app.value, os: f.os.value, abilities: abil, laptop: f.laptop.checked, model_map: mm,
-      pools: {image: f.pool_image.checked, video: f.pool_video.checked}, speed_rank: parseFloat(f.speed_rank.value), note: f.note.value.trim()};
+      pools: {image: f.pool_image.checked, video: f.pool_video.checked}, speed_rank: parseFloat(f.speed_rank.value), note: f.note.value.trim(),
+      machine: f.machine.value.trim(), models_dir: editModelsDir};   // models_dir has no field: an edit keeps it
     var ul = $("boxerrs");
     if (bad.length) { ul.innerHTML = bad.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join(""); return; }
-    post(editName ? "box-edit" : "box-add", rec).then(function (j) {
-      if (j._status >= 400) {
-        ul.innerHTML = (j.errors || [j.error]).map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("");
-        return;
-      }
-      $("boxmsg").textContent = "saved " + rec.name;
-      fillForm(null); loadBoxes(); refresh();
-    });
+    var showErr = function (j) { ul.innerHTML = (j.errors || [j.error]).map(function (x) { return "<li>" + esc(x) + "</li>"; }).join(""); };
+    var save = function () {
+      return post(editName ? "box-edit" : "box-add", rec).then(function (j) {
+        if (j._status >= 400) { showErr(j); loadBoxes(); return; }
+        $("boxmsg").textContent = "saved " + rec.name;
+        fillForm(null); loadBoxes(); refresh();
+      });
+    };
+    if (editName && rec.name !== editName) {      // a new name: rename first (box idle), then save the rest
+      post("box-rename", {name: editName, new_name: rec.name}).then(function (j) {
+        if (j._status >= 400) { showErr(j); return; }
+        editName = rec.name; $("boxformTitle").textContent = "Edit engine " + rec.name; save();
+      });
+    } else save();
   };
 
   var tab = ["#boxes", "#pools", "#settings"].indexOf(location.hash) >= 0 ? location.hash.slice(1) : null;
