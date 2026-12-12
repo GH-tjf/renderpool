@@ -58,6 +58,10 @@ their display names, and the matching A1111 names), `shift` (also turns off reso
 it takes effect), `init_images` (first = canvas, every further one = moodboard), `moodboard_images`,
 `mask` (img2img: white = repaint at `strength`, black = keep), `mask_blur`, `inpainting_mask_invert`, and for
 video models `num_frames` (1-201) and `fps` (1-30).
+`moodboard_weight`: how strongly each moodboard picture steers the result, 0.0-2.0 (default 1.0): one
+number for all, or a list with one per picture in moodboard order (`init_images[1:]` first, then
+`moodboard_images`). A line drawing sent as a moodboard picture with a white canvas at strength 1.0 keeps
+its layout (a light-weight structure guide, no ControlNet needed).
 
 Anything else is listed in `info.ignored`, never dropped silently. Defaults the bridge filled in are in
 `info.defaults_used`; resizes, roundings and fallbacks are in `info.notes`.

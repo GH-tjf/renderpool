@@ -5,6 +5,7 @@ app whose API server is in gRPC mode (TLS). Listens on 127.0.0.1 only.
   GET  /                      200 "dt-grpc-bridge ok" iff a gRPC Echo to Draw Things succeeds, else 503
   POST /sdapi/v1/txt2img      JSON in, {"images": [b64 PNG...], "parameters": {...}, "info": "<json>"} out
   POST /sdapi/v1/img2img      same; init_images[0] = canvas, init_images[1:] + moodboard_images = moodboard
+  POST /sdapi/v1/interrupt    stops the job Draw Things is rendering now; that job answers 409 "stopped"
                               (sent as "shuffle" hints, weight 1.0, like the app's Moodboard)
 
 Errors are JSON {"error": "..."}: 400 bad input, 503 gRPC unreachable, 500 generation failed, 504 timeout.
@@ -13,6 +14,7 @@ Never logs prompts or images: one line per request (time, endpoint, model, size,
 Env: DT_GRPC_ADDR (127.0.0.1:7859)  DT_BRIDGE_PORT (7864)  DT_BRIDGE_TIMEOUT_S (1200)
      DT_BRIDGE_PROBE_TIMEOUT_S (5)  DT_GRPC_TLS (1)  DT_BRIDGE_DEFAULT_SAMPLER (DDIMTrailing)
      DT_BRIDGE_LOG (../state/dt-grpc-requests.log)  DT_BRIDGE_LOG_MAX_BYTES (1000000, x3 rotated files)
+     DT_BRIDGE_STALL_S (120)  DT_BRIDGE_VIDEO_STALL_S (900)  DT_BRIDGE_NO_PROGRESS_S (300; 0 = off)
 
 Protocol: drawthingsai/draw-things-community imageService.proto + config.fbs (GPL-3.0; setup.sh
 fetches them beside this file, see THIRD_PARTY.md).
@@ -77,7 +79,7 @@ IMAGE_KEYS = ("init_images", "moodboard_images", "mask")
 HANDLED = {"prompt", "negative_prompt", "model", "width", "height", "steps", "seed",
            "guidance_scale", "cfg_scale", "strength", "denoising_strength", "batch_size",
            "batch_count", "n_iter", "sampler", "sampler_name", "shift", "init_images",
-           "moodboard_images", "mask", "mask_blur", "inpainting_mask_invert", "num_frames", "fps"}
+           "moodboard_images", "moodboard_weight", "mask", "mask_blur", "inpainting_mask_invert", "num_frames", "fps"}
 DEFAULTS = dict(width=512, height=512, steps=20, guidance_scale=7.0, img2img_strength=0.75)
 MAX_SIDE = 4096
 MAX_IMAGES = 16
@@ -276,6 +278,21 @@ def translate(endpoint, body, default_sampler="DDIMTrailing", rng=None):
     mood += [decode_image(x, "moodboard_images[%d]" % i) for i, x in enumerate(extra_mood or [])]
     if len(mood) > 8:
         raise BadRequest("at most 8 moodboard images")
+    # moodboard_weight: one number for every moodboard picture, or a list with one per picture in moodboard
+    # order (init_images[1:] first, then moodboard_images). 0.0-2.0; default 1.0 (the app's Moodboard).
+    mw = body.get("moodboard_weight")
+    if mw is None:
+        mood_weights = [1.0] * len(mood)
+    elif not mood:
+        ignored.append("moodboard_weight")
+        mood_weights = []
+    elif isinstance(mw, list):
+        if len(mw) != len(mood):
+            raise BadRequest("moodboard_weight list has %d entries for %d moodboard images" % (len(mw), len(mood)))
+        mood_weights = [_float({"moodboard_weight[%d]" % i: x}, "moodboard_weight[%d]" % i, 0.0, 2.0)
+                        for i, x in enumerate(mw)]
+    else:
+        mood_weights = [_float(body, "moodboard_weight", 0.0, 2.0)] * len(mood)
 
     rw, rh = round_up_64(width), round_up_64(height)
     if (rw, rh) != (width, height):
@@ -305,7 +322,7 @@ def translate(endpoint, body, default_sampler="DDIMTrailing", rng=None):
                 guidance_scale=cfg, strength=strength, batch_size=batch_size,
                 batch_count=batch_count, n_expected=batch_size * batch_count * (num_frames or 1),
                 sampler=sampler, num_frames=num_frames, fps=fps, mask=mask_bytes, mask_blur=mask_blur,
-                shift=shift, canvas=canvas, moodboard=mood, ignored=sorted(set(ignored)),
+                shift=shift, canvas=canvas, moodboard=mood, moodboard_weights=mood_weights, ignored=sorted(set(ignored)),
                 notes=notes, defaults_used=defaults_used, parameters=parameters)
 
 
@@ -436,9 +453,13 @@ def make_stub(addr, tls=True):
 
 class Bridge(object):
     def __init__(self, stub, pb, timeout_s=1200.0, probe_timeout_s=5.0, default_sampler="DDIMTrailing",
-                 clock=time.monotonic, stall_s=120.0, video_stall_s=900.0):
+                 clock=time.monotonic, stall_s=120.0, video_stall_s=900.0, no_progress_s=300.0):
         self.stub, self.pb = stub, pb
         self.stall_s = float(stall_s)
+        # a stream that keeps SENDING but never ADVANCES (no new step, picture, preview, audio or download
+        # count) for no_progress_s is dead too: two Wan clips once held two machines 55 min, the silence
+        # watch never fired (something kept arriving) and only a person's stop ended them. 0 = off (old behavior).
+        self.no_progress_s = float(no_progress_s)
         # A video's final decode (all frames at once) sends no stream message: 121 frames at 1280x704 stayed
         # silent > 120 s and the image stall cut killed a healthy job. Videos get this window instead.
         self.video_stall_s = float(video_stall_s)
@@ -446,6 +467,8 @@ class Bridge(object):
         self.default_sampler = default_sampler
         self.clock = clock
         self.gen_lock = threading.Lock()  # Draw Things renders one job at a time
+        self._call_lock = threading.Lock()
+        self._call, self._stop = None, None  # the GenerateImage call in flight, and its "stopped" flag
         self._files, self._files_at = None, 0.0
 
     def echo(self, timeout):
@@ -477,6 +500,18 @@ class Bridge(object):
                            "Draw Things unreachable: " + (grpc_msg(e) if hasattr(e, "code") else type(e).__name__))
         if self._files and model not in self._files:
             raise GrpcFail(400, "model %s is not on the Draw Things server" % model)
+
+    def interrupt(self):
+        """Stop the job Draw Things is rendering now (cancels its gRPC stream). -> True when one was running."""
+        with self._call_lock:
+            call, stop = self._call, self._stop
+            if call is None:
+                return False
+            stop.set()
+        cancel = getattr(call, "cancel", None)
+        if cancel:
+            cancel()
+        return True
 
     def generate(self, endpoint, body):
         """-> (http_status, reply_dict, log_fields)"""
@@ -545,43 +580,110 @@ class Bridge(object):
             req.mask = mask_to_tensor(plan["mask"])
         if plan["moodboard"]:
             req.hints.append(pb.HintProto(hintType="shuffle", tensors=[
-                pb.TensorAndWeight(tensor=image_to_tensor(m), weight=1.0) for m in plan["moodboard"]]))
+                pb.TensorAndWeight(tensor=image_to_tensor(m), weight=w)
+                for m, w in zip(plan["moodboard"], plan.get("moodboard_weights") or [1.0] * len(plan["moodboard"]))]))
         # Draw Things streams a message per step. If it goes silent (the app can sit idle
         # with the request open), cancel after stall_s and answer 503 + X-Box-Down so the pool moves the job elsewhere
         # instead of waiting out the whole deadline.
         stall_s = self.stall_s
-        if stall_s > 0 and (plan.get("num_frames") or 1) > 1:
+        video = (plan.get("num_frames") or 1) > 1
+        if stall_s > 0 and video:
             stall_s = max(stall_s, self.video_stall_s)
+        # no PROGRESS (not just no message) for no_progress_s also ends the job 503 + X-Box-Down. Once the
+        # last sampling step is in, a video's silent final decode gets the silence window above, never less.
+        np_s = self.no_progress_s
+        final_step = max(1, int(plan.get("steps") or 1) - 1)
         call = self.stub.GenerateImage(req, timeout=timeout)
         last = [time.monotonic()]
-        stalled, done = threading.Event(), threading.Event()
+        prog = [last[0], False]  # when the stream last advanced; has it reached the last sampling step?
+        seen, tally = set(), [0, 0]  # signposts/previews/downloads already sent; (messages, advancing messages)
+        stalled, starved, done, stopped = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+        with self._call_lock:
+            self._call, self._stop = call, stopped
+
+        # a video gets the silence window as its floor for the WHOLE job, not only after the last
+        # step - a silent model load or one Wan step longer than np_s is not a dead box (video stall_s >= 900).
+        def np_window():
+            return max(np_s, stall_s) if (prog[1] or video) else np_s
 
         def watch():
-            while not done.wait(min(1.0, stall_s / 4.0)):
-                if time.monotonic() - last[0] > stall_s:
+            tick = min(w for w in (stall_s, np_s) if w > 0) / 4.0
+            while not done.wait(min(1.0, tick)):
+                now = time.monotonic()
+                if stall_s > 0 and now - last[0] > stall_s:
                     stalled.set()
-                    cancel = getattr(call, "cancel", None)
-                    if cancel:
-                        cancel()
-                    return
+                elif np_s > 0 and now - prog[0] > np_window():
+                    starved.set()
+                else:
+                    continue
+                cancel = getattr(call, "cancel", None)
+                if cancel:
+                    cancel()
+                return
 
-        if stall_s > 0:
+        def dead():
+            if stalled.is_set():
+                return GrpcFail(503, "Draw Things went silent for %gs mid-job; request dropped" % stall_s)
+            if starved.is_set():
+                return GrpcFail(503, "Draw Things sent no progress for %gs mid-job (%d messages, %d advancing); "
+                                     "request dropped" % (np_window(), tally[0], tally[1]))
+            return None
+
+        if stall_s > 0 or np_s > 0:
             threading.Thread(target=watch, daemon=True).start()
         got = []
         try:
             for resp in call:
-                last[0] = time.monotonic()
+                now = time.monotonic()
+                last[0] = now
+                tally[0] += 1
                 if resp.generatedImages:
                     got.extend(resp.generatedImages)
+                if advances(resp, seen, final_step, prog):
+                    prog[0] = now
+                    tally[1] += 1
         except Exception:
-            if stalled.is_set():
-                raise GrpcFail(503, "Draw Things went silent for %gs mid-job; request dropped" % stall_s)
+            if stopped.is_set():
+                raise GrpcFail(409, "stopped: the job was stopped while Draw Things was rendering it")
+            err = dead()
+            if err:
+                raise err
             raise
         finally:
             done.set()
-        if stalled.is_set():
-            raise GrpcFail(503, "Draw Things went silent for %gs mid-job; request dropped" % stall_s)
+            with self._call_lock:
+                self._call, self._stop = None, None
+        if stopped.is_set():
+            raise GrpcFail(409, "stopped: the job was stopped while Draw Things was rendering it")
+        err = dead()
+        if err:
+            raise err
         return got
+
+
+def advances(resp, seen, final_step, prog):
+    """does this stream message carry anything NEW (a picture, audio, a signpost / preview / download count
+    not sent before)? A repeat of an earlier one is not progress. Sets prog[1] once sampling reaches final_step."""
+    new = bool(resp.generatedImages or resp.generatedAudio)
+    keys = []
+    if resp.HasField("currentSignpost"):
+        keys.append((b"s", resp.currentSignpost))
+    keys.extend((b"s", sp) for sp in resp.signposts)
+    if resp.HasField("remoteDownload"):
+        keys.append((b"d", resp.remoteDownload))
+    for tag, msg in keys:
+        k = tag + msg.SerializeToString()
+        if k not in seen:
+            seen.add(k)
+            new = True
+        if tag == b"s" and msg.WhichOneof("signpost") == "sampling" and msg.sampling.step >= final_step:
+            prog[1] = True
+    if resp.previewImage:
+        k = b"p%d" % hash(resp.previewImage)
+        if k not in seen:
+            seen.add(k)
+            new = True
+    return new
 
 
 # --------------------------------------------------------------------------------------------
@@ -619,6 +721,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/")
+        if path == "/sdapi/v1/interrupt":
+            # A1111's name for "stop the current job"; answers at once, the stopped job answers 409
+            stopped = self.bridge.interrupt()
+            LOG.info("interrupt %s", "stopped the running job" if stopped else "nothing was running")
+            return self._send(200, {"ok": True, "interrupted": stopped})
         ep = {"/sdapi/v1/txt2img": "txt2img", "/sdapi/v1/img2img": "img2img"}.get(path)
         if ep is None:
             return self._send(404, {"error": "not found"})
@@ -688,7 +795,8 @@ def serve():
                             probe_timeout_s=float(os.environ.get("DT_BRIDGE_PROBE_TIMEOUT_S", "5")),
                             default_sampler=default_sampler,
                             stall_s=float(os.environ.get("DT_BRIDGE_STALL_S", "120")),
-                            video_stall_s=float(os.environ.get("DT_BRIDGE_VIDEO_STALL_S", "900")))
+                            video_stall_s=float(os.environ.get("DT_BRIDGE_VIDEO_STALL_S", "900")),
+                            no_progress_s=float(os.environ.get("DT_BRIDGE_NO_PROGRESS_S", "300")))
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     httpd.daemon_threads = True
     LOG.info("start listen=127.0.0.1:%d grpc=%s tls=%s", port, addr, tls)

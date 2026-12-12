@@ -100,6 +100,16 @@ form.grid .checks label { display: flex; gap: 4px; align-items: center; color: v
 .hist a.pic:hover img { transform: translateY(-2px) scale(1.03); box-shadow: 0 8px 22px rgba(109, 74, 255, .35); }
 .hist .ph { display: flex; align-items: center; justify-content: center; color: var(--muted); }
 .hist .pic { position: relative; }
+/* one line under each picture; everything else behind the (i) button */
+.hist .info { position: absolute; right: 4px; top: 4px; width: 26px; height: 26px; padding: 0; border-radius: 50%; border: 0;
+  background: rgba(0,0,0,.6); color: #fff; font-size: 14px; line-height: 26px; text-align: center; cursor: pointer; }
+.hist .info.on { background: var(--accent, #6d4aff); }
+.hist .tbadge { position: absolute; left: 4px; top: 4px; background: rgba(0,0,0,.65); color: var(--warn); border-radius: 8px; padding: 0 6px; font-size: 11px; font-weight: 600; }
+.hist .bad { color: var(--bad); }
+.hist .h.sel img, .hist .h.sel .ph { outline: 2px solid var(--accent, #6d4aff); outline-offset: 1px; }
+#histPrompt dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 6px 0; }
+#histPrompt dt { color: var(--muted); }
+#histPrompt dd { margin: 0; overflow-wrap: anywhere; }
 .hist .badge { position: absolute; left: 4px; bottom: 4px; background: rgba(0,0,0,.65); color: #fff; border-radius: 8px; padding: 0 6px; font-size: 11px; }
 .hist .h.failed .ph, .hist .h.canceled .ph, .hist .h.abandoned .ph { color: var(--bad); }
 form.grid .hint { font-size: 11px; color: var(--muted); font-weight: normal; }
@@ -404,6 +414,9 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
       var prb = el('<button title="show or hide the prompt">📝</button>');
       prb.onclick = function () { togglePrompt(it.id, renderRunning); };
       li.appendChild(prb);
+      var sb = el('<button class="danger" title="stop drawing it and cancel it">✕</button>');
+      sb.onclick = function () { if (confirm("Stop #" + it.id + " on " + it.backend + "? The work done so far is lost.")) api("cancel", {item: it.id}); };
+      li.appendChild(sb);
       clickToExpand(li, it.id, renderRunning);
       ul.appendChild(li);
     });
@@ -458,10 +471,37 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
     post("prompt", {item: id}).then(function (j) {
       promptCache[id] = j._status >= 400 ? {error: j.error || ("HTTP " + j._status)} : j; done(); });
   }
+  // when a picture was made, short form for the card: "6:12 PM" today, "11/29 6:12 PM" otherwise
+  function made(t, long) {
+    if (!t) return "";
+    var d = new Date(t * 1000), now = new Date();
+    var tm = d.toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"});
+    if (long) return d.toLocaleDateString(undefined, {weekday: "short", month: "short", day: "numeric", year: "numeric"}) + ", " + tm;
+    return d.toDateString() === now.toDateString() ? tm : d.toLocaleDateString(undefined, {month: "numeric", day: "numeric"}) + " " + tm;
+  }
+  var histById = {};
   function showHistPrompt() {
     var d = $("histPrompt");
     d.hidden = histPromptId == null;
-    if (histPromptId != null) d.innerHTML = "#" + histPromptId + " " + promptBody(histPromptId);
+    [].forEach.call(document.querySelectorAll("#history .h"), function (h) {
+      var on = h.getAttribute("data-id") === String(histPromptId);
+      h.classList.toggle("sel", on); var b = h.querySelector(".info"); if (b) b.classList.toggle("on", on); });
+    if (histPromptId == null) return;
+    var it = histById[histPromptId] || {id: histPromptId}, m = it.run_model || it.model || "", mi = modelInfo(it.model || m);
+    var rows = [["Made", made(it.finished || it.created, true)],
+      ["Result", it.state + (it.http_status && it.http_status !== 200 ? " (" + it.http_status + ")" : "") + (it.error ? " — " + it.error : "")],
+      ["Ran on", (it.backend || "-") + (it.seconds != null ? " · took " + secs(it.seconds) : "")],
+      ["Model", m ? (mi.label || m) + (mi.label && mi.label !== m ? " (" + m + ")" : "") : ""],
+      ["Sent by", [it.seat ? "seat " + it.seat : "", it.source ? "via " + it.source : ""].filter(Boolean).join(" ")],
+      ["Project", it.group || ""], ["Name", it.label || ""],
+      ["Size", it.width && it.height ? it.width + " × " + it.height : ""],
+      ["Steps / seed", [it.steps, it.seed].filter(function (x) { return x != null && x !== ""; }).join(" / ")],
+      ["Tries", it.attempts > 1 ? it.attempts : ""],
+      ["Test", it.test ? "TEST ONLY - this model is not cleared for production" : ""]];
+    d.innerHTML = '<b>#' + esc(it.id) + '</b> <button class="small" id="histClose" title="close">✕</button><dl>' +
+      rows.filter(function (r) { return r[1] !== "" && r[1] != null; }).map(function (r) {
+        return "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>"; }).join("") + "</dl>" + promptBody(histPromptId);
+    $("histClose").onclick = function () { histPromptId = null; showHistPrompt(); };
   }
   function renderQueue() {
     var ul = $("queue"); ul.innerHTML = "";
@@ -498,6 +538,7 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
     $("histNote").textContent = (S.history_keep_days > 0 ? "finished jobs are deleted after " + S.history_keep_days + " days" : "") +
       ((S.keep_forever_for || []).length ? (S.history_keep_days > 0 ? "; " : "") + "your form pictures are kept until you clear them (Gallery shows them all)" : "");
     if (box.getAttribute("data-sig") === sig) return;     // unchanged: keep the loaded thumbnails
+    histById = {};
     box.setAttribute("data-sig", sig); box.innerHTML = "";
     if (!S.history.length) { box.appendChild(el('<div class="muted">nothing yet</div>')); return; }
     S.history.forEach(function (it) {
@@ -511,13 +552,19 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
                         : it.thumb ? '<a class="pic" href="' + esc(it.thumb) + '" target="_blank" title="RenderPool keeps only this small copy for ' + esc(it.source) +
                                      ' pictures; the full picture is saved by ' + esc(it.source) + ' in its own job folder">' + img + badge + "</a>"
                         : '<div class="pic">' + img + badge + "</div>";
-      box.appendChild(el('<div class="h ' + esc(it.state) + '" title="' + esc(it.label || it.prompt) + '">' + pic + "<div>#" + it.id + " " + esc(it.state) +
-        (it.http_status && it.http_status !== 200 ? " " + it.http_status : "") + '</div><div class="muted">' +
-        esc(it.backend || "-") + " · " + secs(it.seconds) + "</div>" +
-        histModel(it) + histWho(it) +
-        (it.test ? '<div class="testflag" title="TEST ONLY - not cleared for production">TEST ONLY</div>' : "") +
-        '<button class="small hp" title="show this picture&#39;s prompt below the pictures">📝 prompt</button>' + "</div>"));
-      box.lastChild.querySelector(".hp").onclick = function () {
+      histById[it.id] = it;
+      // the picture, an (i) for the details, and ONE line: number + when it was made (+ the state if not done)
+      var tip = [made(it.finished || it.created), (modelInfo(it.model || it.run_model || "").label || it.run_model || it.model || ""),
+                 it.seat ? "by " + it.seat : it.source ? "by " + it.source : "", it.label || it.prompt || ""].filter(Boolean).join(" · ");
+      var extra = '<button class="info" title="details: when, where, model, who, prompt">ⓘ</button>' +
+                  (it.test ? '<span class="tbadge" title="TEST ONLY - not cleared for production">TEST</span>' : "");
+      pic = pic.replace(/<\/(a|div)>$/, extra + "</$1>");
+      box.appendChild(el('<div class="h ' + esc(it.state) + '" data-id="' + esc(it.id) + '" title="' + esc(tip) + '">' + pic +
+        '<div class="hm">#' + it.id + " · " + esc(made(it.finished || it.created)) +
+        (it.state !== "done" ? ' · <span class="bad">' + esc(it.state) + (it.http_status && it.http_status !== 200 ? " " + it.http_status : "") + "</span>" : "") +
+        "</div></div>"));
+      box.lastChild.querySelector(".info").onclick = function (e) {
+        e.preventDefault(); e.stopPropagation();
         if (histPromptId === it.id) { histPromptId = null; showHistPrompt(); return; }
         histPromptId = it.id; showHistPrompt(); loadPrompt(it.id, showHistPrompt); };
     });

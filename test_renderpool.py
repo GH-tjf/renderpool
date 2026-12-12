@@ -115,6 +115,8 @@ class FakeDT(object):
         self.images = None         # a list of base64 strings to return instead of one picture (e.g. video frames)
         self.active = 0
         self.max_active = 0
+        self.interruptible = False  # True: POST /sdapi/v1/interrupt stops the job drawing now (dt-grpc-bridge)
+        self.stop_ev = threading.Event()
         self.lock = threading.Lock()
         self.httpd = None
 
@@ -141,18 +143,32 @@ class FakeDT(object):
                 self._send(200, b'{"model":"fake.ckpt","steps":8}')
 
             def do_POST(self):
+                if fake.interruptible and self.path.endswith("/interrupt"):
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    with fake.lock:
+                        busy = fake.active > 0
+                    if busy:
+                        fake.stop_ev.set()
+                    return self._send(200, json.dumps({"ok": True, "interrupted": busy}).encode())
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 rec = {"prompt": body.get("prompt"), "model": body.get("model"),
                        "endpoint": self.path.rsplit("/", 1)[1], "t0": time.time(), "body": body}
                 with fake.lock:
                     fake.active += 1
                     fake.max_active = max(fake.max_active, fake.active)
-                time.sleep(fake.delay)
+                if fake.interruptible:
+                    stopped = fake.stop_ev.wait(fake.delay)
+                    fake.stop_ev.clear()
+                else:
+                    stopped = False
+                    time.sleep(fake.delay)
                 with fake.lock:
                     fake.active -= 1
                     rec["t1"] = time.time()
                     rec["dropped"] = fake.drop
                     fake.calls.append(rec)
+                if stopped:
+                    return self._send(409, b'{"error": "stopped"}')
                 if fake.drop:
                     self.close_connection = True
                     return None
@@ -560,6 +576,25 @@ class TestQueue(Base):
         self.assertEqual(fb.prompts(), ["pinned"])
         self.assertEqual(self.post("bad", headers={"X-RenderPool-Backend": "nope"})[0], 400)
 
+    def test_pin_to_a_box_known_down_is_refused_at_once(self):
+        # a pin to an offline box must answer now, not queue until the caller gives up
+        port = free_port()
+        fa, fb = self.fake(0.02), self.fake(0.02, port=port)
+        self.broker([{"name": "a", "url": fa.url, "speed_rank": 1}, {"name": "b", "url": fb.url, "speed_rank": 50}])
+        fb.stop()
+        deadline = time.time() + 10
+        while time.time() < deadline and any(b["name"] == "b" and b["up"] for b in self.state()["boxes"]):
+            time.sleep(0.1)
+        self.assertFalse([b for b in self.state()["boxes"] if b["name"] == "b"][0]["up"])
+        t0 = time.time()
+        st, body = self.post("pinned-down", headers={"X-RenderPool-Backend": "b"})
+        self.assertEqual(st, 503)
+        self.assertLess(time.time() - t0, 5)
+        self.assertIn("offline", str(body))
+        self.assertEqual(fb.prompts(), [])
+        st, _ = self.post("unpinned")             # the pool itself still works
+        self.assertEqual(st, 200)
+
     def test_box_model_map_used(self):
         f = self.fake(0.02)
         self.broker([{"name": "b", "url": f.url, "models": ["x.gguf"], "model_map": {"k_q6p.ckpt": "x.gguf"}}])
@@ -937,6 +972,44 @@ class TestQueue(Base):
         self.assertEqual(mine["prompt"], "")               # every API job hides its prompt
         with urllib.request.urlopen(self.base + "/renderpool/api/state", timeout=5) as r:
             self.assertNotIn(b"secret scene text", r.read())
+
+    def test_cancel_running_stops_it_and_frees_the_box(self):
+        f = self.fake(5.0)
+        f.interruptible = True
+        self.broker([{"name": "a", "url": f.url}])
+        h = {"r": self.post_bg("r", headers={"X-RenderPool-Label": "r"})}
+        self.wait_until(lambda: len(self.state()["running"]) == 1, what="running")
+        t0 = time.time()
+        code, res = self.ctl("cancel", item=self.item_id("r"))
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["stopping"], [self.item_id("r")])
+        h["r"]["thread"].join(5)
+        self.assertLess(time.time() - t0, 3)                # seconds, not the job's 5 s
+        self.assertEqual(h["r"]["result"][0], 409)
+        self.assertEqual(self.item("r")["state"], "canceled")
+        self.assertIn("stopped in RenderPool", self.item("r")["error"])
+        self.assertEqual(self.brokers[-1].db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 0)  # not a timing
+        f.delay = 0.05
+        h2 = {"n": self.post_bg("n", headers={"X-RenderPool-Label": "n"})}
+        self.join(h2)
+        self.assertEqual(h2["n"]["result"][0], 200)          # the box is free and still in use
+        self.assertTrue(self.brokers[-1].box("a").up)
+
+    def test_cancel_running_when_box_says_idle_is_refused(self):
+        f = self.fake(0.6)
+        f.interruptible = True
+        self.broker([{"name": "a", "url": f.url}])
+        h = {"r": self.post_bg("r", headers={"X-RenderPool-Label": "r"})}
+        self.wait_until(lambda: len(self.state()["running"]) == 1, what="running")
+        with f.lock:
+            f.active -= 1                                    # the box reports nothing drawing
+        code, res = self.ctl("cancel", item=self.item_id("r"))
+        with f.lock:
+            f.active += 1
+        self.assertEqual(code, 409, res)
+        self.assertIn("nothing is drawing", res["error"])
+        self.join(h)
+        self.assertEqual(self.item("r")["state"], "done")
 
     def test_fix9a_cancel_group_never_touches_running(self):
         f = self.fake(0.6)
@@ -2403,6 +2476,50 @@ class TestAsync(Base):
         time.sleep(0.4)
         b.purge_replies()
         self.assertEqual(self.get(d["result"])[0], 200)               # past key_replay_s, inside async_keep_s
+
+    # a 100 MB clip reply written into SQLite under the broker lock stalled every caller for
+    # 15-40 s. A kept reply of reply_file_min_bytes or more is a file; the row holds a short marker.
+    def _reply_row_len(self, b, item):
+        with b.lock:
+            return b.db.execute("SELECT length(resp_body) FROM items WHERE id=?", (item,)).fetchone()[0]
+
+    def test_reply_file_big_reply_is_a_file_replayed_collected_then_purged(self):
+        f = self.fake(0.02)
+        b = self.broker([{"name": "a", "url": f.url}], key_replay_s=0.5, reply_file_min_bytes=1)
+        st1, body1, h1 = self.post_full("big", headers={"X-RenderPool-Key": "rpf1"})
+        st2, body2, h2 = self.post_full("big", headers={"X-RenderPool-Key": "rpf1"})
+        self.assertEqual((st1, st2), (200, 200))
+        self.assertEqual(body1, body2)
+        self.assertEqual(h2["X-RenderPool-Replay"], "1")
+        self.assertEqual(len(f.calls), 1)
+        item = int(h1["X-RenderPool-Item"])
+        self.assertLess(self._reply_row_len(b, item), 64)            # a marker, not the reply
+        path = os.path.join(self.tmp, "state", "replies", "%d.bin" % item)
+        self.assertTrue(os.path.isfile(path))
+        st, body, _ = self.get("/renderpool/api/result/%d" % item)
+        self.assertEqual((st, body), (200, body1))
+        time.sleep(0.6)
+        b.purge_replies()
+        self.assertFalse(os.path.exists(path))                     # purge removes the file too
+        self.assertEqual(self.get("/renderpool/api/result/%d" % item)[0], 410)
+
+    def test_reply_file_small_reply_stays_a_row(self):
+        f = self.fake(0.02)
+        b = self.broker([{"name": "a", "url": f.url}])              # default cap (4 MB) > a test picture
+        st, body, h = self.post_full("small", headers={"X-RenderPool-Key": "rpf1s"})
+        self.assertEqual(st, 200)
+        self.assertEqual(self._reply_row_len(b, int(h["X-RenderPool-Item"])), len(body))
+        self.assertFalse(os.path.isdir(os.path.join(self.tmp, "state", "replies")))
+
+    def test_reply_file_lost_file_is_no_reply(self):
+        f = self.fake(0.02)
+        self.broker([{"name": "a", "url": f.url}], reply_file_min_bytes=1)
+        st, body, h = self.post_full("lost", headers={"X-RenderPool-Key": "rpf1l"})
+        item = int(h["X-RenderPool-Item"])
+        os.remove(os.path.join(self.tmp, "state", "replies", "%d.bin" % item))
+        self.assertEqual(self.get("/renderpool/api/result/%d" % item)[0], 410)
+        self.assertEqual(self.post("lost", headers={"X-RenderPool-Key": "rpf1l"})[0], 200)
+        self.assertEqual(len(f.calls), 2)                           # no stale replay: drawn again
 
     def test_restart_keeps_an_unstarted_job_and_never_reruns_a_running_one(self):
         f = self.fake(0.02)

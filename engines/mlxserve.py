@@ -45,6 +45,7 @@ def _err(status, text):
 
 class MlxServeEngine(object):
     ENDPOINTS = ("video",)
+    KIND_ENDPOINTS = {"video": ("video",)}   # clips only: a picture model is never sent here
 
     def __init__(self, base_url, box, run_cmd=None, dt_models_dir=None):
         self.base_url = base_url.rstrip("/")

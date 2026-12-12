@@ -42,8 +42,9 @@ def make_mp4():
 
 
 class FakeComfy(object):
-    def __init__(self, mp4, delay=0.0, fail=None, ref_node=True):
+    def __init__(self, mp4, delay=0.0, fail=None, ref_node=True, png_out=False, unets=(), ckpts=()):
         self.mp4, self.delay, self.fail, self.ref_node = mp4, delay, fail, ref_node
+        self.png_out, self.unets, self.ckpts = png_out, list(unets), list(ckpts)
         self.uploads, self.prompts, self.freed, self.interrupted = [], [], 0, 0
         self.done_at = {}
         fake = self
@@ -68,6 +69,18 @@ class FakeComfy(object):
                     return self._send(200, {comfyui.REF_NODE: {}} if fake.ref_node else {})
                 if p == "/object_info/UnetLoaderGGUF":
                     return self._send(200, {"UnetLoaderGGUF": {"input": {"required": {"unet_name": [["a.gguf", "b.gguf"]]}}}})
+                if p == "/object_info/CheckpointLoaderSimple" and fake.ckpts:
+                    return self._send(200, {"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [fake.ckpts]}}}})
+                if p == "/object_info/UNETLoader" and fake.unets:
+                    return self._send(200, {"UNETLoader": {"input": {"required": {"unet_name": [fake.unets]}}}})
+                if p.startswith("/history/") and fake.png_out and not fake.fail \
+                        and time.time() >= fake.done_at.get(p.rsplit("/", 1)[1], 0):
+                    pid = p.rsplit("/", 1)[1]
+                    return self._send(200, {pid: {"status": {"status_str": "success", "completed": True},
+                                                  "outputs": {"9": {"images": [{"filename": "i_00001_.png",
+                                                                                "subfolder": "renderpool", "type": "output"}]}}}})
+                if p.startswith("/view?") and fake.png_out:
+                    return self._send(200, raw=PNG, ctype="image/png")
                 if p.startswith("/history/"):
                     pid = p.rsplit("/", 1)[1]
                     if time.time() < fake.done_at.get(pid, 0):
@@ -140,7 +153,7 @@ class TestComfyUIEngine(unittest.TestCase):
 
     def test_registry_and_endpoints(self):
         self.assertIn("comfyui", ENGINES)
-        self.assertEqual(endpoints_of(ENGINES["comfyui"]), ("video",))
+        self.assertEqual(endpoints_of(ENGINES["comfyui"]), ("video", "txt2img", "img2img"))
 
     def test_up_down_models(self):
         f, eng = self.fake()
@@ -194,9 +207,176 @@ class TestComfyUIEngine(unittest.TestCase):
         self.assertEqual(st, 400)
         self.assertEqual(f.prompts, [])
 
-    def test_not_video_is_a_404(self):
+    def test_unknown_endpoint_is_a_404(self):
         f, eng = self.fake()
-        self.assertEqual(eng.run("txt2img", body(), 5)[0], 404)
+        self.assertEqual(eng.run("upscale", body(), 5)[0], 404)
+
+    def test_full_size_models_are_listed_with_the_ggufs(self):
+        f, eng = self.fake(unets=["k.safetensors"])
+        self.assertEqual(eng.list_models(), {"a.gguf", "b.gguf", "k.safetensors"})
+        f, eng = self.fake(unets=["k.safetensors"], ref_node=False)       # no H3 node: pictures only
+        self.assertEqual(eng.list_models(), {"k.safetensors"})
+
+    def test_a_full_size_clip_runs_the_native_recipe_and_keeps_models_loaded(self):
+        f, eng = self.fake()
+        st, _, raw = eng.run("video", body(model="h3.safetensors", num_frames=30, width=100, height=70), 30)
+        self.assertEqual(st, 200, raw[:300])
+        g = f.prompts[0]
+        self.assertEqual(g["1"]["class_type"], "UNETLoader")
+        self.assertEqual(g["1"]["inputs"]["unet_name"], "h3.safetensors")
+        self.assertEqual(g["2"]["inputs"]["lora_name"], comfyui.NATIVE_H3_LORA)
+        self.assertEqual(g["5"]["inputs"]["clip_name"], comfyui.NATIVE_H3_CLIP)
+        self.assertEqual(g["13"]["inputs"]["steps"], comfyui.NATIVE_H3_STEPS)
+        ref = g["10"]["inputs"]
+        self.assertEqual(ref["length"] % 17, 5)
+        self.assertGreaterEqual(ref["length"], 30)
+        self.assertEqual((ref["width"] % 32, ref["height"] % 32), (0, 0))
+        self.assertEqual(ref["ref_audios.ref_audio_0"], ["9", 0])
+        self.assertEqual(f.freed, 0)                                            # stays loaded
+
+    def test_txt2img_answers_in_a1111_shape(self):
+        f, eng = self.fake(png_out=True)
+        b = json.dumps({"model": "k.safetensors", "prompt": "a barn", "width": 1000, "height": 600,
+                        "steps": 6, "seed": 9}).encode()
+        st, _, raw = eng.run("txt2img", b, 30)
+        self.assertEqual(st, 200, raw[:300])
+        d = json.loads(raw)
+        self.assertEqual(base64.b64decode(d["images"][0]), PNG)
+        g = f.prompts[0]
+        self.assertEqual(g["6"]["class_type"], "EmptyFlux2LatentImage")
+        self.assertEqual((g["6"]["inputs"]["width"], g["6"]["inputs"]["height"]), (992, 608))
+        k = g["7"]["inputs"]
+        self.assertEqual((k["steps"], k["seed"], k["cfg"], k["denoise"]), (6, 9, 1.0, 1.0))
+        self.assertEqual(k["positive"], ["4", 0])
+        self.assertEqual(f.uploads, [])
+        self.assertEqual(f.freed, 0)
+
+    def test_img2img_uses_the_start_picture_and_references(self):
+        f, eng = self.fake(png_out=True)
+        p = base64.b64encode(PNG).decode()
+        b = json.dumps({"model": "k.safetensors", "prompt": "x", "width": 64, "height": 64, "seed": 1,
+                        "init_images": [p, p], "moodboard_images": [p], "denoising_strength": 0.6}).encode()
+        st, _, raw = eng.run("img2img", b, 30)
+        self.assertEqual(st, 200, raw[:300])
+        g = f.prompts[0]
+        self.assertEqual(g["6"]["class_type"], "VAEEncode")                  # start picture, not empty latent
+        self.assertEqual(g["7"]["inputs"]["denoise"], 0.6)
+        self.assertEqual(g["7"]["inputs"]["steps"], comfyui.IMAGE_STEPS)
+        self.assertEqual(g["7"]["inputs"]["positive"], ["r1r", 0])           # init_images[1] + 1 moodboard, chained
+        self.assertEqual(g["r1r"]["inputs"]["conditioning"], ["r0r", 0])
+        self.assertEqual(len(f.uploads), 3)
+        bad = json.dumps({"model": "k.safetensors", "init_images": ["bm90IGEgcGljdHVyZQ=="]}).encode()
+        self.assertEqual(eng.run("img2img", bad, 5)[0], 400)
+        bad = json.dumps({"model": "k.safetensors", "denoising_strength": 1.5}).encode()
+        self.assertEqual(eng.run("img2img", bad, 5)[0], 400)
+
+    # -- picture and clip recipes ------------------------------------------
+    def test_flux2_klein_has_its_own_recipe(self):
+        f, eng = self.fake(png_out=True)
+        p = base64.b64encode(PNG).decode()
+        m = "flux-2-klein-4b.safetensors"
+        self.assertEqual(eng.run("txt2img", json.dumps({"model": m, "prompt": "a", "width": 64, "height": 64,
+                                                        "seed": 3}).encode(), 30)[0], 200)
+        g = f.prompts[-1]
+        self.assertEqual((g["2"]["inputs"]["clip_name"], g["2"]["inputs"]["type"]), (comfyui.FLUX2_CLIP, "flux2"))
+        self.assertEqual(g["13"]["class_type"], "Flux2Scheduler")
+        self.assertEqual(g["13"]["inputs"]["steps"], comfyui.FLUX2_STEPS)
+        self.assertEqual(g["6"]["class_type"], "EmptyFlux2LatentImage")
+        self.assertEqual(g["11"]["inputs"]["cfg"], 1.0)
+        # img2img below 1: the starting picture is the latent, the schedule is stretched and split
+        self.assertEqual(eng.run("img2img", json.dumps({"model": m, "prompt": "a", "width": 64, "height": 64, "seed": 3,
+                                                        "steps": 4, "init_images": [p],
+                                                        "denoising_strength": 0.5}).encode(), 30)[0], 200)
+        g = f.prompts[-1]
+        self.assertEqual(g["6"]["class_type"], "VAEEncode")
+        self.assertEqual(g["13"]["inputs"]["steps"], 8)
+        self.assertEqual(g["15"]["inputs"]["sigmas"], ["13s", 1])
+        # an edit (denoise 1 with a canvas): the canvas becomes the first reference, the latent is empty
+        self.assertEqual(eng.run("img2img", json.dumps({"model": m, "prompt": "blue", "width": 64, "height": 64,
+                                                        "init_images": [p], "moodboard_images": [p],
+                                                        "denoising_strength": 1.0}).encode(), 30)[0], 200)
+        g = f.prompts[-1]
+        self.assertEqual(g["6"]["class_type"], "EmptyFlux2LatentImage")
+        self.assertEqual(g["11"]["inputs"]["positive"], ["r1r", 0])
+        self.assertEqual(g["r0r"]["inputs"]["conditioning"], ["4", 0])
+
+    def test_z_image_turbo_recipe_and_no_references(self):
+        f, eng = self.fake(png_out=True)
+        m = "z_image_turbo_bf16.safetensors"
+        self.assertEqual(eng.run("txt2img", json.dumps({"model": m, "prompt": "a", "width": 64, "height": 64}).encode(),
+                                 30)[0], 200)
+        g = f.prompts[-1]
+        self.assertEqual(g["2"]["inputs"]["type"], "lumina2")
+        self.assertEqual(g["1s"]["class_type"], "ModelSamplingAuraFlow")
+        self.assertEqual((g["7"]["inputs"]["sampler_name"], g["7"]["inputs"]["steps"]), ("res_multistep", comfyui.ZIMAGE_STEPS))
+        p = base64.b64encode(PNG).decode()
+        self.assertEqual(eng.run("img2img", json.dumps({"model": m, "init_images": [p], "moodboard_images": [p]}).encode(),
+                                 5)[0], 400)
+
+    def test_a_clip_on_txt2img_comes_back_the_draw_things_way(self):
+        f, eng = self.fake()
+        p = base64.b64encode(PNG).decode()
+        st, _, raw = eng.run("img2img", json.dumps({"model": "Wan2_1-I2V-14B-480p_fp8_e4m3fn_scaled_KJ.safetensors",
+                                                    "prompt": "waves", "width": W, "height": H, "num_frames": 6,
+                                                    "init_images": [p], "steps": 4,
+                                                    "guidance_scale": 5.0}).encode(), 30)
+        self.assertEqual(st, 200, raw[:300])
+        d = json.loads(raw)
+        self.assertGreaterEqual(len(d["images"]), N - 1)
+        self.assertEqual(base64.b64decode(d["images"][0])[:8], b"\x89PNG\r\n\x1a\n")
+        g = f.prompts[-1]
+        self.assertEqual(g["10"]["class_type"], "WanImageToVideo")
+        self.assertEqual(g["10"]["inputs"]["length"], 9)                       # 4k+1
+        self.assertEqual(g["10"]["inputs"]["clip_vision_output"], ["41", 0])
+        self.assertEqual((g["7"]["inputs"]["steps"], g["7"]["inputs"]["cfg"]), (4, 5.0))
+        # an I2V model with no start picture, and a T2V model with one, are refused (never silently changed)
+        self.assertEqual(eng.run("txt2img", json.dumps({"model": "wan2.1_i2v_480p_14B_fp16.safetensors"}).encode(), 5)[0], 400)
+        self.assertEqual(eng.run("img2img", json.dumps({"model": "wan2.1_t2v_1.3B_fp16.safetensors",
+                                                        "init_images": [p]}).encode(), 5)[0], 400)
+        # 5B TI2V without a start picture: text to video on the Wan 2.2 latent
+        self.assertEqual(eng.run("txt2img", json.dumps({"model": "wan2.2_ti2v_5B_fp16.safetensors", "width": W,
+                                                        "height": H, "num_frames": 5}).encode(), 30)[0], 200)
+        g = f.prompts[-1]
+        self.assertEqual(g["10"]["class_type"], "Wan22ImageToVideoLatent")
+        self.assertEqual(g["3"]["inputs"]["vae_name"], "wan2.2_vae.safetensors")
+        # the families
+        fam = comfyui.video_family
+        self.assertEqual([fam("wan2.1_fun_inp_v1.1_1.3B_bf16.safetensors"), fam("wan2.1_t2v_1.3B_fp16.safetensors"),
+                          fam("minimax_h3_fl2va_pruned_bf16.safetensors"), fam("a.gguf"),
+                          fam("flux-2-klein-4b.safetensors"), fam("wan2.2_s2v_14B_fp8_scaled.safetensors")],
+                         ["wan21_fun_inp", "wan21_t2v", "h3_fl2va", "h3", None, None])
+
+    def test_ltx_is_listed_from_checkpoints_and_drawn_in_two_stages(self):
+        f, eng = self.fake(unets=["k.safetensors"], ckpts=["ltx-2.3-22b-dev-fp8.safetensors", "sd15.safetensors"])
+        self.assertEqual(eng.list_models(), {"k.safetensors", "ltx-2.3-22b-dev-fp8.safetensors", "a.gguf", "b.gguf"})
+        p = base64.b64encode(PNG).decode()
+        st, _, raw = eng.run("img2img", json.dumps({"model": "ltx-2.3-22b-dev-fp8.safetensors", "prompt": "a", "width": 100,
+                                                    "height": 70, "num_frames": 10, "init_images": [p]}).encode(), 30)
+        self.assertEqual(st, 200, raw[:300])
+        g = f.prompts[-1]
+        self.assertEqual((g["10"]["inputs"]["width"], g["10"]["inputs"]["height"], g["10"]["inputs"]["length"]), (64, 64, 17))   # 128 floor, half size
+        self.assertEqual(g["2"]["inputs"]["lora_name"], comfyui.LTX_DISTILLED_LORA)
+        self.assertEqual((g["43"]["inputs"]["strength"], g["44"]["inputs"]["strength"]), (0.7, 1.0))
+        self.assertEqual(g["12"]["inputs"]["video_latent"], ["43", 0])
+        self.assertEqual(g["22"]["inputs"]["video_latent"], ["44", 0])
+        st, _, raw = eng.run("video", body(model="ltx-2.3-22b-dev-fp8.safetensors", ref_audios=[]), 30)
+        self.assertEqual(st, 200, raw[:300])
+        self.assertIn("audio_data", json.loads(raw))                           # LTX makes sound
+
+    def test_fl2va_uses_the_first_last_frame_node(self):
+        f, eng = self.fake()
+        p = base64.b64encode(PNG).decode()
+        st, _, raw = eng.run("video", body(model="minimax_h3_fl2va_pruned_bf16.safetensors", ref_audios=[]), 30)
+        self.assertEqual(st, 200, raw[:300])
+        g = f.prompts[-1]
+        self.assertEqual(g["10"]["class_type"], "MiniMaxH3ImageToVideo")
+        self.assertEqual(g["10"]["inputs"]["first_frame"], ["30", 0])
+        self.assertEqual(g["2"]["inputs"]["lora_name"], comfyui.FL2VA_LORA)
+        self.assertEqual(eng.run("video", body(model="minimax_h3_fl2va_pruned_bf16.safetensors"), 5)[0], 400)  # + audio
+        st, _, raw = eng.run("img2img", json.dumps({"model": "minimax_h3_fl2va_pruned_bf16.safetensors", "width": W,
+                                                    "height": H, "num_frames": 6, "init_images": [p]}).encode(), 30)
+        self.assertEqual(st, 200, raw[:300])
+        self.assertIn("images", json.loads(raw))
 
     def test_timeout_interrupts(self):
         f, eng = self.fake(delay=5.0)

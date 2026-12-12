@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boxes as boxlib  # noqa: E402
-from engines import ENGINES, BoxSaysDown, EngineDown, EngineTimeout, endpoints_of  # noqa: E402
+from engines import ENGINES, BoxSaysDown, EngineDown, EngineTimeout, endpoints_of, features_of, needs_of  # noqa: E402
 
 VERSION = "0.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,6 +65,8 @@ DEFAULTS = {
     "default_max_wait_s": 1800,     # >= the longest time a caller holds its request open
     "retry_after_s": 30,
     "key_replay_s": 600,
+    "reply_file_min_bytes": 4194304,  # a kept reply this big or bigger is a file in <db dir>/replies, not a row (0 = rows only):
+                                      # a 100 MB clip written into SQLite under the broker lock stalls every caller
     "async_keep_s": 86400,          # a job sent with "Prefer: respond-async" keeps its reply this long
     "group_affinity": True,
     "affinity_max_wait_s": 120,
@@ -120,6 +122,7 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 """
 # columns added after v1.0; added in place to an older database
+REPLY_FILE_TAG = b"RPFILE\0"   # resp_body holding this + a file name = the reply is in <db dir>/replies
 MIGRATIONS = (("dkey", "TEXT"), ("resp_status", "INTEGER"), ("resp_ctype", "TEXT"), ("resp_body", "BLOB"),
               ("thumb", "TEXT"), ("frames", "INTEGER"), ("seat", "TEXT"),
               ("keep_s", "REAL"))   # per-item reply retention (async jobs); NULL = key_replay_s
@@ -273,6 +276,14 @@ def load_config(path=None, overrides=None):
                                        for k, v in lf.items()):
         raise SystemExit("renderpool: licensed_families must map each file name prefix to its license text")
     return cfg
+
+
+def item_needs(item):
+    """-> the request features a queued item needs, from its stored params (written at submit; old rows need none)."""
+    try:
+        return frozenset(json.loads(item["params"] or "{}").get("needs") or ())
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return frozenset()
 
 
 def classify_file(name, test_kinds=None):
@@ -579,6 +590,7 @@ class Broker(object):
         self.results = {}         # item id -> (status, ctype, body, headers) while someone is waiting
         self.waiters = {}         # item id -> number of callers blocked on it
         self.dropped = set()      # running items whose last caller disconnected
+        self.halting = set()      # running items a person stopped; their box was told to stop drawing
         self.group_backend = {}   # group -> backend name it last ran on (affinity)
         self.threads = []
         self.httpd = None
@@ -784,6 +796,15 @@ class Broker(object):
             return None, (400, "renderpool: request body is not JSON: %s" % e)
         if pin and not self.box(pin):
             return None, (400, "renderpool: unknown backend %r" % pin)
+        if pin:
+            # ⛔ A PIN TO A BOX KNOWN TO BE DOWN IS REFUSED AT ONCE, NEVER A SILENT WAIT. Jobs pinned to an offline
+            #   box once sat queued 23 and 44 min with no reply
+            #   until the caller gave up. Known down = probed at least once and failed (next_probe set,
+            #   up False). A box still being relaunched, or not yet probed since startup, still queues.
+            pb = self.box(pin)
+            if not pb.up and pb.next_probe > 0 and not pb.relaunching:
+                return None, (503, "RenderPool: box %s is offline%s; not queued - send it unpinned, "
+                                   "or to a box that is up" % (pin, (" (%s)" % pb.last_error) if pb.last_error else ""))
         if body.get("model") is not None and not isinstance(body.get("model"), str):
             return None, (400, "RenderPool: model must be a string")
         for k in sorted(body):
@@ -797,10 +818,17 @@ class Broker(object):
             return None, (422, "RenderPool: model %s is not on the cleared list (test models run only for sources %s)"
                           % (model, ", ".join(self.cfg["test_sources"]) or "none"))
         blobs = ("init_images", "moodboard_images", "ref_images", "ref_audios")   # pictures/sound: counted, never stored twice
-        params = dict((k, v) for k, v in body.items() if k not in blobs)
+        singles = ("first_frame", "last_frame", "continue_from")                   # one picture / one clip each
+        params = dict((k, v) for k, v in body.items() if k not in blobs and k not in singles)
         for k in blobs:
             if k in body:
                 params[k] = "%d %s" % (len(body.get(k) or []), "sound(s)" if k == "ref_audios" else "image(s)")
+        for k in singles:
+            if body.get(k) is not None:
+                params[k] = "1 clip" if k == "continue_from" else "1 image"
+        needs = needs_of(endpoint, body)
+        if needs:
+            params["needs"] = sorted(needs)
 
         def as_int(v):
             try:
@@ -810,8 +838,17 @@ class Broker(object):
 
         with self.wake:
             if not self.holders(model, pin, endpoint):  # "no box can run this" is said at once, never a silent wait
-                return None, (422, "RenderPool: no box that can do %s holds model %s%s" % (
-                    kind, model, " for /v1/video/generations" if endpoint == "video" else ""))
+                hint = ""
+                if kind == "video" and endpoint != "video" and self.holders(model, pin, "video"):
+                    hint = "; boxes holding it make clips on /v1/video/generations - send it there"
+                elif kind == "image" and endpoint == "video" and self.holders(model, pin, "txt2img"):
+                    hint = "; it is a picture model - send it to /sdapi/v1/txt2img or img2img"
+                return None, (422, "RenderPool: no box that can do %s holds model %s%s%s" % (
+                    kind, model, " for /v1/video/generations" if endpoint == "video" else "", hint))
+            if needs and not self.holders(model, pin, endpoint, needs):
+                return None, (422, "RenderPool: no box holding model %s can do %s (engines that can: %s)" % (
+                    model, ", ".join(sorted(needs)),
+                    ", ".join(sorted(n for n, e in ENGINES.items() if needs <= features_of(e, endpoint))) or "none"))
             pos = self._insert_position(priority)
             cur = self.db.execute(
                 "INSERT INTO items(created, source, grp, label, priority, endpoint, model, width, height, steps, "
@@ -842,8 +879,9 @@ class Broker(object):
                 row = self.db.execute(
                     "SELECT * FROM items WHERE dkey=? AND resp_body IS NOT NULL AND finished>=?-COALESCE(keep_s, ?) "
                     "ORDER BY finished DESC LIMIT 1", (key, time.time(), float(self.cfg["key_replay_s"]))).fetchone()
-                if row:
-                    return "reply", (row["resp_status"], row["resp_ctype"] or "application/json", row["resp_body"],
+                kept = self._load_reply(row["resp_body"]) if row else None
+                if kept is not None:
+                    return "reply", (row["resp_status"], row["resp_ctype"] or "application/json", kept,
                                      {"X-RenderPool-Backend": row["backend"] or "", "X-RenderPool-Model": row["run_model"] or "",
                                       "X-RenderPool-Replay": "1", "X-RenderPool-Item": str(row["id"])})
             item_id, err = self.enqueue(endpoint, data, source=source, group=group, label=label,
@@ -941,6 +979,41 @@ class Broker(object):
             self._unwait(item_id)
         return res or (500, "application/json", b'{"error":"renderpool lost the result"}', {})
 
+    def _replies_dir(self):
+        return os.path.join(os.path.dirname(self.cfg["db_path"]) or ".", "replies")
+
+    def _store_reply(self, item_id, body):
+        """-> what the resp_body column holds for a kept reply: the bytes, or (reply_file_min_bytes and over) a short
+        REPLY_FILE_TAG marker naming <db dir>/replies/<id>.bin. A file that cannot be written falls back to the row."""
+        cap = int(self.cfg.get("reply_file_min_bytes") or 0)
+        if cap <= 0 or len(body) < cap:
+            return sqlite3.Binary(body)
+        name = "%d.bin" % item_id
+        try:
+            d = self._replies_dir()
+            os.makedirs(d, exist_ok=True)
+            tmp = os.path.join(d, name + ".tmp")
+            with open(tmp, "wb") as f:
+                f.write(body)
+            os.replace(tmp, os.path.join(d, name))
+        except OSError as e:
+            self.log("keeping item %d's reply as a file failed (%r): kept in the database" % (item_id, e))
+            return sqlite3.Binary(body)
+        return sqlite3.Binary(REPLY_FILE_TAG + name.encode())
+
+    def _load_reply(self, blob):
+        """resp_body -> the reply bytes, or None when its file is gone."""
+        if blob is None:
+            return None
+        b = bytes(blob)
+        if not b.startswith(REPLY_FILE_TAG):
+            return b
+        try:
+            with open(os.path.join(self._replies_dir(), os.path.basename(b[len(REPLY_FILE_TAG):].decode())), "rb") as f:
+                return f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
     def _finish(self, item_id, state, status=None, error="", output=None, ctype="application/json", body=None,
                 headers=None):
         if body is None:
@@ -953,7 +1026,7 @@ class Broker(object):
             "UPDATE items SET state=?, finished=?, http_status=?, error=?, output=COALESCE(?, output), body=NULL, "
             "resp_status=?, resp_ctype=?, resp_body=? WHERE id=?",
             (state, time.time(), status, error, output, status if keep else None, ctype if keep else None,
-             sqlite3.Binary(body) if keep else None, item_id))
+             self._store_reply(item_id, body) if keep else None, item_id))
         ev = self.events.pop(item_id, None)
         if self.waiters.get(item_id, 0) > 0:
             self.results[item_id] = (status or 500, ctype, body, headers or {})
@@ -989,8 +1062,10 @@ class Broker(object):
         """-> the model file to send to box b, or None when b cannot run this item (pin, inventory)."""
         if item["pin"] and item["pin"] != b.name:
             return None
-        if item["endpoint"] not in endpoints_of(b.engine):
+        if item["endpoint"] not in endpoints_of(b.engine, self.kind_of(item["model"])):
             return None   # a clip never goes to a Draw Things box, a picture never to the clip engine
+        if not item_needs(item) <= features_of(b.engine, item["endpoint"]):
+            return None   # never hand a field to an engine that would silently drop it
         return self.file_on(b, item["model"]) or self.prompt_test_file(b, item["model"])
 
     def machine_busy(self, b):
@@ -1009,11 +1084,12 @@ class Broker(object):
         return (b.in_pool(kind) and b.up and not b.needs_you and not b.relaunching
                 and (not b.rec["laptop"] or b.on_ac is True))
 
-    def holders(self, model, pin="", endpoint=None):
+    def holders(self, model, pin="", endpoint=None, needs=frozenset()):
         """-> boxes able to do this model's kind that hold the model, checked in its pool or not."""
         kind = self.kind_of(model)
         return [b for b in self.boxes if kind in b.rec["abilities"] and (not pin or b.name == pin)
-                and (endpoint is None or endpoint in endpoints_of(b.engine))
+                and (endpoint is None or endpoint in endpoints_of(b.engine, kind))
+                and (not needs or (endpoint is not None and needs <= features_of(b.engine, endpoint)))
                 and (self.file_on(b, model) is not None or self.prompt_test_file(b, model) is not None)]
 
     def expected_seconds(self, b, model, w, h):
@@ -1166,6 +1242,14 @@ class Broker(object):
                 return
             row = self.db.execute("SELECT attempts, has_caller FROM items WHERE id=?", (item_id,)).fetchone()
             gone = item_id in self.dropped and self.waiters.get(item_id, 0) == 0
+            if item_id in self.halting:
+                # a person stopped it: whatever the box answered (409, an error, a dropped stream), the job is
+                # canceled - never requeued, never counted as a run, and the box is not marked down
+                self.halting.discard(item_id)
+                self._finish(item_id, "canceled", status=409,
+                             error="stopped in RenderPool while %s was drawing it (after %.0f s)" % (b.name, secs))
+                self.wake.notify_all()
+                return
             headers = {"X-RenderPool-Backend": b.name, "X-RenderPool-Model": model or "", "X-RenderPool-Item": str(item_id)}
             if prompt_test:
                 headers["X-RenderPool-Prompt-Test"] = "1"
@@ -1554,11 +1638,20 @@ class Broker(object):
 
     def purge_replies(self):
         """Stored responses are kept only for the key replay window."""
+        files = []
         with self.lock:
             if not self.stopping:
+                args = (time.time(), float(self.cfg["key_replay_s"]))
+                files = [r[0] for r in self.db.execute(
+                    "SELECT id FROM items WHERE resp_body IS NOT NULL AND finished<?-COALESCE(keep_s, ?) "
+                    "AND length(resp_body)<64", args).fetchall()]
                 self.db.execute("UPDATE items SET resp_body=NULL, resp_status=NULL, resp_ctype=NULL "
-                                "WHERE resp_body IS NOT NULL AND finished<?-COALESCE(keep_s, ?)",
-                                (time.time(), float(self.cfg["key_replay_s"])))
+                                "WHERE resp_body IS NOT NULL AND finished<?-COALESCE(keep_s, ?)", args)
+        for item_id in files:
+            try:
+                os.remove(os.path.join(self._replies_dir(), "%d.bin" % item_id))
+            except OSError:
+                pass
 
     def _monitor(self):
         last_purge = 0.0
@@ -1746,13 +1839,37 @@ class Broker(object):
                 body = {"item": item_id, "state": row["state"],
                         "position": ids.index(item_id) + 1 if item_id in ids else None}
                 return 202, "application/json", jdump(body).encode(), {"Retry-After": str(int(self.cfg["retry_after_s"]))}
-            if row["resp_body"] is None:
+            kept = self._load_reply(row["resp_body"])
+            if kept is None:
                 body = {"item": item_id, "state": row["state"],
                         "error": "finished, but no reply is kept (send an X-RenderPool-Key; kept %ss)" % self.cfg["key_replay_s"]}
                 return 410, "application/json", jdump(body).encode(), {}
-            return (row["resp_status"], row["resp_ctype"] or "application/json", bytes(row["resp_body"]),
+            return (row["resp_status"], row["resp_ctype"] or "application/json", kept,
                     {"X-RenderPool-Item": str(item_id), "X-RenderPool-Backend": row["backend"] or "",
                      "X-RenderPool-Model": row["run_model"] or "", "X-RenderPool-Replay": "1"})
+
+    def _stop_running(self, item_id):
+        """Cancel a job a box is drawing now: tell the box to stop; the job ends 'canceled' when the box's
+        run returns (seconds, not the job's full time). -> (status, reply). 409 when the box cannot stop."""
+        b = next((x for x in self.boxes if x.current == item_id), None)
+        stop = getattr(b.engine, "interrupt", None) if b is not None else None
+        if stop is None:
+            why = "no box is drawing it" if b is None else "box %s cannot stop a running job" % b.name
+            return 409, {"error": "item %d is running and %s; it will finish" % (item_id, why)}
+        if item_id in self.halting:
+            return 200, {"ok": True, "stopping": [item_id], "box": b.name, "note": "already stopping"}
+        self.halting.add(item_id)
+        try:
+            stopped = stop()
+        except Exception as e:  # noqa: BLE001 - a plug-in failing must not break the control API
+            self.log("stopping item %d on %s failed: %r" % (item_id, b.name, e))
+            stopped = None
+        if not stopped:
+            self.halting.discard(item_id)
+            why = "it says nothing is drawing" if stopped is False else "it cannot stop a running job"
+            return 409, {"error": "item %d is running on %s and %s; it will finish" % (item_id, b.name, why)}
+        self.log("item %d: stop sent to %s" % (item_id, b.name))
+        return 200, {"ok": True, "stopping": [item_id], "box": b.name}
 
     def _control(self, verb, a):
         if verb in ("pause", "resume"):
@@ -1785,11 +1902,13 @@ class Broker(object):
                 rows = self.db.execute("SELECT id FROM items WHERE state='queued' AND grp=?", (a["group"],)).fetchall()
                 for r in rows:
                     self._finish(r[0], "canceled", status=409, error="canceled in RenderPool")
+                # a group's running job always finishes (fix9a: its caller gets a body); stop one by its item
                 return 200, {"ok": True, "canceled": [r[0] for r in rows]}
             row = self._item(a)
+            if row["state"] == "running":
+                return self._stop_running(row["id"])
             if row["state"] != "queued":
-                return 409, {"error": "item %d is %s; only queued items can be canceled "
-                                      "(a running picture is never interrupted)" % (row["id"], row["state"])}
+                return 409, {"error": "item %d is already %s" % (row["id"], row["state"])}
             self._finish(row["id"], "canceled", status=409, error="canceled in RenderPool")
             return 200, {"ok": True, "canceled": [row["id"]]}
         if verb == "prompt":

@@ -57,6 +57,12 @@ main { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(au
 .card .play { position: absolute; left: 8px; bottom: 8px; padding: 2px 8px; border-radius: 8px; background: rgba(0,0,0,.65); color: #fff; font-size: 13px; }
 .meta { padding: 6px 8px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .meta b { color: var(--ink); font-weight: 600; }
+/* one line under each picture; who/model/size behind the (i) button, same as History */
+.card .info { position: absolute; right: 6px; top: 6px; width: 28px; height: 28px; padding: 0; border-radius: 50%; border: 0;
+  background: rgba(0,0,0,.6); color: #fff; font-size: 15px; line-height: 28px; text-align: center; cursor: pointer; }
+.card .info.on { background: var(--accent, #6d4aff); }
+.meta .more { margin-top: 4px; }
+.meta .more[hidden] { display: none; }
 .mine { color: var(--accent); }
 .empty { grid-column: 1 / -1; color: var(--muted); padding: 24px 0; }
 @media (max-width: 480px) { main { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } }
@@ -161,13 +167,17 @@ main { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(au
         if (it.video) { var pb = document.createElement("span"); pb.className = "play"; pb.textContent = "▶ play"; a.appendChild(pb); }
         c.appendChild(a);
         var m = document.createElement("div"); m.className = "meta";
-        var b = document.createElement("b"); b.textContent = "#" + it.id + " "; m.appendChild(b);
-        m.appendChild(document.createTextNode(when(it.finished)));
-        var who = document.createElement("div");
-        if (it.mine) { who.className = "mine"; who.textContent = "mine (form)"; }
-        else who.textContent = [it.seat, it.group, it.source].filter(Boolean).join(" · ");
-        m.appendChild(who);
-        if (it.model) { var md = document.createElement("div"); md.textContent = it.model; m.appendChild(md); }
+        var b = document.createElement("b"); b.textContent = "#" + it.id; m.appendChild(b);
+        m.appendChild(document.createTextNode(" · " + when(it.finished)));
+        var who = it.mine ? "mine (form)" : [it.seat, it.group, it.source].filter(Boolean).join(" · ");
+        var more = document.createElement("div"); more.className = "more"; more.hidden = true;
+        [who, it.model, it.width && it.height ? it.width + " × " + it.height : ""].filter(Boolean).forEach(function (t) {
+          var d = document.createElement("div"); d.textContent = t; if (t === who && it.mine) d.className = "mine"; more.appendChild(d); });
+        m.appendChild(more);
+        a.title = [when(it.finished), who, it.model].filter(Boolean).join(" · ") + " — " + a.title;
+        var ib = document.createElement("button"); ib.className = "info"; ib.textContent = "ⓘ"; ib.title = "details: who sent it, model, size";
+        ib.onclick = function (e) { e.preventDefault(); e.stopPropagation(); more.hidden = !more.hidden; ib.classList.toggle("on", !more.hidden); };
+        a.appendChild(ib);
         c.appendChild(m); grid.appendChild(c);
       });
     }).catch(function () { $("count").textContent = "could not load the gallery"; });

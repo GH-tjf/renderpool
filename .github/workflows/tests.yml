@@ -37,6 +37,8 @@ jobs:
         run: python test_mlxserve.py
       - name: test_renderpool
         run: python test_renderpool.py
+      - name: test_references_continue
+        run: python test_references_continue.py
       - name: package builds and the command starts
         run: |
           python -m venv /tmp/pkg

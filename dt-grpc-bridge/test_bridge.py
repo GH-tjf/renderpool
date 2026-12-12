@@ -161,6 +161,18 @@ class TestTranslate(unittest.TestCase):
         self.assertEqual((p["req_width"], p["req_height"], p["width"], p["height"]), (704, 448, 700, 390))
         self.assertTrue(any("rounded up" in n for n in p["notes"]))
 
+    def test_moodboard_weight(self):
+        two = dict(width=64, height=64, init_images=[b64png((1, 1, 1))],
+                   moodboard_images=[b64png((2, 2, 2)), b64png((3, 3, 3))])
+        self.assertEqual(bridge.translate("img2img", body(**two))["moodboard_weights"], [1.0, 1.0])
+        self.assertEqual(bridge.translate("img2img", body(moodboard_weight=0.4, **two))["moodboard_weights"], [0.4, 0.4])
+        self.assertEqual(bridge.translate("img2img", body(moodboard_weight=[1.5, 0.3], **two))["moodboard_weights"], [1.5, 0.3])
+        for bad in ([1.0], [1.0, 2.5], 2.1, -0.1, "x", True):
+            with self.assertRaises(bridge.BadRequest):
+                bridge.translate("img2img", body(moodboard_weight=bad, **two))
+        p = bridge.translate("txt2img", body(width=64, height=64, moodboard_weight=0.5))
+        self.assertIn("moodboard_weight", p["ignored"])
+
     def test_init_split_canvas_and_moodboard(self):
         p = bridge.translate("img2img", body(width=640, height=384, init_images=[
             b64png((255, 0, 0)), b64png((0, 0, 255), (40, 20)), "data:image/png;base64," + b64png((0, 9, 0))],
@@ -318,6 +330,12 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(len(req.hints), 1)
         self.assertEqual(req.hints[0].hintType, "shuffle")
         self.assertEqual([t.weight for t in req.hints[0].tensors], [1.0, 1.0])
+        stub2 = FakeStub()
+        st, rep, _ = mk(stub2).generate("img2img", body(init_images=[b64png(), b64png((0, 0, 255))],
+                                                        moodboard_images=[b64png((1, 2, 3))], strength=1.0,
+                                                        moodboard_weight=[1.5, 0.25]))
+        self.assertEqual(st, 200, rep)
+        self.assertEqual([t.weight for t in stub2.requests[0].hints[0].tensors], [1.5, 0.25])
         self.assertEqual(json.loads(rep["info"])["moodboard_images"], 2)
         self.assertNotIn("init_images", rep["parameters"])
 
@@ -413,6 +431,194 @@ class TestBridge(unittest.TestCase):
         finally:
             b.gen_lock.release()
         self.assertEqual(st, 504, rep)
+
+
+
+class TestInterrupt(unittest.TestCase):
+    def test_interrupt_stops_the_running_job_and_answers_409(self):
+        stub = StallStub()
+        br = mk(stub, stall_s=0)  # no stall watcher: only interrupt can end it
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=br.generate("txt2img", body())))
+        t.start()
+        for _ in range(100):
+            if br._call is not None:
+                break
+            time.sleep(0.02)
+        self.assertTrue(br.interrupt())
+        t.join(5)
+        st, rep, _ = out["r"]
+        self.assertEqual(st, 409, rep)
+        self.assertIn("stopped", rep["error"])
+        self.assertTrue(stub.call.canceled.is_set())
+        self.assertIsNone(br._call)
+
+    def test_interrupt_with_nothing_running(self):
+        self.assertFalse(mk(FakeStub()).interrupt())
+
+    def test_finished_job_is_not_marked_stopped(self):
+        br = mk(FakeStub(), stall_s=0.4)
+        st, rep, _ = br.generate("txt2img", body())
+        self.assertEqual(st, 200, rep)
+        self.assertFalse(br.interrupt())
+
+    def test_http_interrupt_route(self):
+        stub = StallStub()
+        br = mk(stub, stall_s=0)
+        srv, port = serve_bridge(br)
+        try:
+            res = {}
+
+            def gen():
+                req = urllib.request.Request("http://127.0.0.1:%d/sdapi/v1/txt2img" % port, data=json.dumps(body()).encode(),
+                                             headers={"Content-Type": "application/json"})
+                try:
+                    urllib.request.urlopen(req, timeout=10)
+                except urllib.error.HTTPError as e:
+                    res["code"] = e.code
+                    res["down"] = e.headers.get("X-Box-Down")
+            t = threading.Thread(target=gen)
+            t.start()
+            for _ in range(100):
+                if br._call is not None:
+                    break
+                time.sleep(0.02)
+            req = urllib.request.Request("http://127.0.0.1:%d/sdapi/v1/interrupt" % port, data=b"{}",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(json.loads(r.read())["interrupted"], True)
+            t.join(5)
+            self.assertEqual(res.get("code"), 409)
+            self.assertIsNone(res.get("down"))  # a stopped job must not mark the box down
+        finally:
+            srv.shutdown()
+
+
+# ---- no-progress path - advances(), the starved 503, final-step widening, 0=off --------
+def sp(step):
+    return pb.ImageGenerationResponse(currentSignpost=pb.ImageGenerationSignpostProto(
+        sampling=pb.ImageGenerationSignpostProto.Sampling(step=step)))
+
+
+def img_resp():
+    return pb.ImageGenerationResponse(generatedImages=[bridge.image_to_tensor(Image.new("RGB", (512, 512), (0, 9, 0)))])
+
+
+class ScriptedCall(object):
+    """A GenerateImage stream that sends [(delay_s, response), ...] in order, then ends; cancel() ends it early."""
+    def __init__(self, script):
+        self.script, self.canceled = list(script), threading.Event()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self.script:
+            raise StopIteration
+        delay, resp = self.script.pop(0)
+        if self.canceled.wait(delay):
+            raise FakeRpcError(grpc.StatusCode.CANCELLED, "Canceled")
+        return resp
+
+    def cancel(self):
+        self.canceled.set()
+
+
+class ScriptedStub(FakeStub):
+    def __init__(self, script, **kw):
+        FakeStub.__init__(self, **kw)
+        self.script = script
+
+    def GenerateImage(self, req, timeout=None):
+        self.requests.append(req)
+        self.call = ScriptedCall(self.script)
+        return self.call
+
+
+def repeats(step, n, gap=0.05):
+    return [(gap, sp(step)) for _ in range(n)]
+
+
+class TestNoProgress(unittest.TestCase):
+    def test_advances_repeat_signpost_is_not_progress(self):
+        seen, prog = set(), [0.0, False]
+        self.assertTrue(bridge.advances(sp(1), seen, 3, prog))
+        self.assertFalse(bridge.advances(sp(1), seen, 3, prog))   # the same signpost again is not progress
+        self.assertTrue(bridge.advances(sp(2), seen, 3, prog))
+        self.assertFalse(prog[1])
+        self.assertTrue(bridge.advances(sp(3), seen, 3, prog))
+        self.assertTrue(prog[1])                                   # the last sampling step is in
+
+    def test_advances_previews_and_images(self):
+        seen, prog = set(), [0.0, False]
+        self.assertTrue(bridge.advances(pb.ImageGenerationResponse(previewImage=b"a"), seen, 3, prog))
+        self.assertFalse(bridge.advances(pb.ImageGenerationResponse(previewImage=b"a"), seen, 3, prog))
+        self.assertTrue(bridge.advances(pb.ImageGenerationResponse(previewImage=b"b"), seen, 3, prog))
+        self.assertTrue(bridge.advances(img_resp(), seen, 3, prog))
+        self.assertTrue(bridge.advances(img_resp(), seen, 3, prog))  # a picture is always progress
+        self.assertFalse(bridge.advances(pb.ImageGenerationResponse(), seen, 3, prog))
+
+    def test_repeats_without_progress_answer_503_starved(self):
+        stub = ScriptedStub([(0, sp(1))] + repeats(1, 40) + [(0, img_resp())])
+        t0 = time.monotonic()
+        st, rep, _ = mk(stub, stall_s=5.0, no_progress_s=0.4).generate("txt2img", body())
+        self.assertEqual(st, 503, rep)
+        self.assertIn("no progress", rep["error"])
+        self.assertTrue(stub.call.canceled.is_set())
+        self.assertLess(time.monotonic() - t0, 1.6)                # cut near 0.4 s, not after the 2 s of repeats
+
+    def test_no_progress_zero_is_off(self):
+        stub = ScriptedStub([(0, sp(1))] + repeats(1, 16) + [(0, img_resp())])
+        st, rep, _ = mk(stub, stall_s=5.0, no_progress_s=0).generate("txt2img", body())
+        self.assertEqual(st, 200, rep)
+
+    def test_final_step_widens_the_window(self):
+        # steps=4 -> final_step 3: once step 3 is in, repeats get the silence window (1.0 s), not no_progress_s (0.3 s)
+        stub = ScriptedStub([(0, sp(1)), (0, sp(2)), (0, sp(3))] + repeats(3, 12) + [(0, img_resp())])
+        st, rep, _ = mk(stub, stall_s=1.0, no_progress_s=0.3).generate("txt2img", body(steps=4))
+        self.assertEqual(st, 200, rep)
+        # control: the same repeats before the last step are cut
+        stub = ScriptedStub([(0, sp(1))] + repeats(1, 12) + [(0, img_resp())])
+        st, rep, _ = mk(stub, stall_s=1.0, no_progress_s=0.3).generate("txt2img", body(steps=4))
+        self.assertEqual(st, 503, rep)
+        self.assertIn("no progress", rep["error"])
+
+    def test_starved_503_reply_carries_box_down_header(self):
+        srv, port = serve_bridge(mk(ScriptedStub([(0, sp(1))] + repeats(1, 40)), stall_s=5.0, no_progress_s=0.3))
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/sdapi/v1/txt2img" % port,
+                                         data=json.dumps(body()).encode(), headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=10)
+            self.assertEqual(cm.exception.code, 503)
+            self.assertEqual(cm.exception.headers.get("X-Box-Down"), "1")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestVideoNoProgressFloor(unittest.TestCase):
+    """a video's silent stretch BEFORE its last step (model load, one long Wan step) shorter than
+    the video silence window must not be cut by the shorter no-progress window."""
+    def test_video_silent_load_longer_than_no_progress_is_not_cut(self):
+        stub = ScriptedStub([(0, sp(1)), (0.8, img_resp())])
+        st, rep, _ = mk(stub, stall_s=0.2, video_stall_s=2.0, no_progress_s=0.4).generate(
+            "txt2img", body(num_frames=9, steps=8))
+        self.assertEqual(st, 200, rep)
+
+    def test_video_repeats_past_the_floor_are_still_cut(self):
+        stub = ScriptedStub([(0, sp(1))] + repeats(1, 60) + [(0, img_resp())])
+        t0 = time.monotonic()
+        st, rep, _ = mk(stub, stall_s=0.2, video_stall_s=1.0, no_progress_s=0.4).generate(
+            "txt2img", body(num_frames=9, steps=8))
+        self.assertEqual(st, 503, rep)
+        self.assertIn("no progress", rep["error"])
+        self.assertLess(time.monotonic() - t0, 2.6)
+
+    def test_image_keeps_the_short_window(self):
+        stub = ScriptedStub([(0, sp(1))] + repeats(1, 30) + [(0, img_resp())])
+        st, rep, _ = mk(stub, stall_s=5.0, video_stall_s=2.0, no_progress_s=0.4).generate("txt2img", body(steps=8))
+        self.assertEqual(st, 503, rep)
 
 
 if __name__ == "__main__":

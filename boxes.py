@@ -8,6 +8,7 @@ and no free-form command can be set over HTTP.
 
 Python 3 standard library only.
 """
+import math
 import os
 import re
 import shlex
@@ -164,7 +165,7 @@ def validate(rec, engines=("a1111",), cleared=None):
             if pools[k] and k not in abil:
                 errs.append("the %s pool needs the %s ability" % (k, k))
     sr = rec.get("speed_rank")
-    if not isinstance(sr, (int, float)) or isinstance(sr, bool) or sr <= 0:
+    if not isinstance(sr, (int, float)) or isinstance(sr, bool) or (isinstance(sr, float) and not math.isfinite(sr)) or sr <= 0:
         errs.append("speed_rank must be a positive number (expected seconds per picture)")
     return errs
 

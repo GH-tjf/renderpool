@@ -126,6 +126,16 @@ goes to them, a clip job never goes to an A1111 box) and answer `{"format": "rgb
 `ref_audios`, `moodboard_images` and `init_images` are counted, never stored in the queue. See the README's
 "Video engines" section for what each needs.
 
+**With a start picture** (image-to-video, e.g. Wan 2.2 TI2V 5B, Wan 2.1 I2V 14B): use `POST /sdapi/v1/img2img`
+with the same fields plus `init_images: [<base64 picture>]`. RenderPool passes the path through unchanged, and
+Draw Things reads `init_images` only on img2img. Send `denoising_strength: 1.0` and use an I2V model at its
+native size. Measured on an Apple-silicon Mac, one start picture, 17 frames at 16 fps:
+- `wan_v2.1_14b_i2v_480p_q8p` at 832x480, strength 1.0: frame 1 = the start picture, 660 s, little motion.
+- `wan_v2.2_5b_ti2v_f16` at 1280x704, strength 1.0: ignores the start picture, 180 s.
+- With no strength sent (a partial repaint): same subject, different picture, and blocky at 480x272.
+- 14B I2V at 12 steps: model load ~9 s; ~20 s per frame (5 fr 147 s, 17 fr 390 s, 33 fr ~840 s with
+  real camera motion). Time scales with steps and with the machine.
+
 ## History
 
 - Every successful job gets a thumbnail (`thumb_px`, default 256 px long side, made with macOS `sips`; elsewhere
@@ -140,6 +150,11 @@ goes to them, a clip job never goes to an A1111 box) and answer `{"format": "rgb
 - **Gallery** (`/renderpool/gallery`, also a tab): every stored picture and video, newest first, filtered by
   mine/API/everything, kind, seat and group. No prompts. Data: `GET /renderpool/api/gallery?scope=&kind=&seat=&group=&limit=`.
 - Prompts stay hidden as before (API jobs always, plus `hide_prompt_for`); the pictures themselves are shown.
+- Each card shows ONE line under the picture: `#id · when it was made` (time only for today, else date + time), plus
+  the state in red when it is not `done`; a TEST badge sits on the picture. The **ⓘ** on the picture opens the details
+  panel below the pictures: full date and year, result, box and seconds, model, who sent it, project, size, steps/seed,
+  and the prompt (when it is shown at all). Tap ⓘ again or ✕ to close. Hovering a card shows time, model and sender.
+  The Gallery tab works the same way: `#id · date time`, with ⓘ for who/model/size.
 - **Clear history** (page button, with a confirm; API verb `clear-history {"scope": "all"|"mine"|"others"}`)
   deletes finished jobs (done, failed, canceled, abandoned, orphaned) and their thumbnails and copies: `mine` =
   the `keep_forever_for` sources, `others` = everyone else. Queued and running jobs are never touched.
@@ -207,12 +222,18 @@ The `a1111` plug-in: `GET /` for `is_up` (any answer below 500 counts, since API
 no page there); `POST /sdapi/v1/<endpoint>` for `run`; models from the Draw Things Models folder for
 `app: drawthings`, else `GET /sdapi/v1/sd-models`.
 
-The `comfyui` plug-in (`engines/comfyui.py`) and the `mlxserve` plug-in (`engines/mlxserve.py`) are video-only
-examples of engines with their own APIs.
+The `comfyui` plug-in (`engines/comfyui.py`): `GET /system_stats` for `is_up`; models are the files ComfyUI's
+loaders can load. It answers Draw Things' calls in Draw Things' shape, so a ComfyUI box stands in for one:
+`txt2img`/`img2img` with a picture model draw a picture (FLUX.2 klein, FLUX 3 Klein, Z-Image), and **the same two
+endpoints with a clip model plus `num_frames`/`fps` make a clip** (Wan 2.1 I2V / T2V / Fun-InP, Wan 2.2 TI2V 5B,
+MiniMax H3 FL2VA, LTX-2.3), exactly as on Draw Things. It also takes mlx-serve's `/v1/video/generations` (MiniMax H3
+Ref2VA). Which recipe runs is decided by the model file's name (`video_family`, `image_family`). A box's
+`model_map` points each cleared model at the file that box holds.
 
-**Wanted: more engines.** InvokeAI and SwarmUI each have their own API and each need one
-class like `engines/a1111.py`. `test_engine_contract.py`
-checks any engine against the contract.
+The `mlxserve` plug-in (`engines/mlxserve.py`) is a video-only example of an engine with its own API.
+
+**Wanted: more engines.** InvokeAI and SwarmUI each have their own API and each need one class like
+`engines/a1111.py`. `test_engine_contract.py` checks any engine against the contract.
 
 ## Optional request headers
 
@@ -249,7 +270,12 @@ Every picture answer carries `X-RenderPool-Backend` (the box), `X-RenderPool-Mod
 - **Re-sort the queue**: `POST /renderpool/api/bump {"seat"|"source"|"model"|"group": X, "to": "front"|"back"}`
   moves every queued job matching that one field to the top (or bottom), keeping their order. On the
   page, click a 👤 seat or a model chip; from the shell, `renderpool.py ctl bump --seat batch-script`.
-- Canceling only cancels queued jobs; a running job always finishes.
+- **Cancel a job**: `POST /renderpool/api/cancel {"item": N}` (page: ✕ on the row; shell: `renderpool.py ctl cancel N`).
+  A queued job is canceled at once. A **running** job is stopped on its box: the box drops the work within seconds
+  and is free for the next job; the job ends `canceled` (its caller gets 409), and its time is not counted as a run.
+  The reply is 200 `{"stopping": [N], "box": B}`. Boxes that can stop: Draw Things via dt-grpc-bridge and ComfyUI.
+  mlx-serve and Draw Things in plain HTTP mode cannot: 409, the job finishes.
+  `cancel {"group": G}` cancels the group's QUEUED jobs only; its running job finishes (stop it by its item number).
 - After a restart, jobs whose caller was waiting are `abandoned`; page submits are queued again. An async
   job that had not started keeps its place; one that was running is `abandoned`, never run twice.
 - `GET /renderpool/api/group/<group>` gives `{"group","paused","all_paused","queued","running","position_of_first"}`.
@@ -321,7 +347,7 @@ renderpool.py ctl [--url URL | --config FILE] [--json] VERB
   list | status
   pause  [--group G | --item N]      resume [--group G | --item N]
   front N | up N | down N | move N POS
-  cancel N | cancel --group G
+  cancel N | cancel --group G      (N may be running: its box stops drawing it)
   pin N [BOX]                        (no BOX = unpin)
   pool BOX image|video on|off
   backend BOX on|off                 (same as: pool BOX image on|off)

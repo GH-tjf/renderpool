@@ -28,10 +28,33 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `dt-grpc-bridge`: img2img masks (`mask`, `mask_blur`, `inpainting_mask_invert`), video `num_frames` and
   `fps`, and a separate silence window for video jobs (`DT_BRIDGE_VIDEO_STALL_S`, 900 s).
 
+- `comfyui` engine draws pictures and clips the Draw Things way: `txt2img`/`img2img` with a picture model
+  (FLUX.2 klein 4B, FLUX 3 Klein, Z-Image Turbo) answer A1111's `{"images": [...]}`; the same endpoints with a
+  clip model plus `num_frames`/`fps` make a clip (Wan 2.1 I2V 14B / T2V 1.3B / Fun-InP 1.3B, Wan 2.2 TI2V 5B,
+  MiniMax H3 FL2VA first/last frame, LTX-2.3 22B distilled with sound). The recipe is picked by the model
+  file's name. A full-size (non-GGUF) H3 runs ComfyUI's own template recipe and keeps its models loaded.
+- Several reference pictures (up to 9) and sounds (up to 3), `first_frame` / `last_frame`, and `continue_from`
+  (continue a clip from its tail) on video jobs. Routing is needs-aware: a job that uses one of these goes
+  only to an engine that honors it, never to one that would silently drop it.
+- Cancel a **running** job: `cancel {"item": N}` (page ✕ on a Running row, `ctl cancel N`) tells its box to stop
+  drawing; the job ends `canceled` within seconds and the box takes the next job. Engines gain an optional
+  `interrupt()`; dt-grpc-bridge gains `POST /sdapi/v1/interrupt` (cancels the gRPC stream). A group cancel still
+  leaves its running job to finish.
+- History and Gallery cards show when each picture was made in one line (`#id · 6:12 PM`, with the date when it
+  is not today); everything else moved behind an **ⓘ** on the picture. Works by tap on a phone, not hover only.
+- `reply_file_min_bytes` (default 4 MB): a kept reply that big or bigger is stored as a file next to the
+  database instead of a SQLite row, so a large clip no longer stalls every caller behind the broker lock.
+- `dt-grpc-bridge`: `moodboard_weight` (0-2, one number or one per picture); a stream that keeps sending but
+  never advances for `DT_BRIDGE_NO_PROGRESS_S` (300 s, 0 = off) is canceled and answered 503 + `X-Box-Down`
+  so RenderPool requeues it; a video job gets the video silence window as its no-progress floor for the whole job.
+
 ### Changed
 
 - The page calls boxes "Engines" (one machine can run several engines). The API and config still say box.
 - `keep_copies_for` accepts `"*"` for every source.
+- A clip model sent to a picture endpoint (or a picture model sent to the video endpoint) of an engine that
+  cannot draw it is refused with a 422 naming the right endpoint (`KIND_ENDPOINTS`).
+- A request pinned to a box known to be offline is refused at once (503) instead of waiting in the queue.
 
 ## [0.1.0] - 2026-11-08
 
