@@ -13,6 +13,7 @@ Python 3 standard library only. See README.md.
 """
 import argparse
 import base64
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -499,6 +500,7 @@ class Box(object):
         self.power_checked = 0.0
         self.needs_you = False
         self.api_down_since = None  # when the API was first seen down while the app was running
+        self.down_since = None      # when a probe first failed in this outage; None = up or not probed yet
 
     @property
     def name(self):
@@ -584,6 +586,21 @@ class Broker(object):
                 self.invalid.append({"rec": r, "errors": errs})
                 continue
             self.boxes.append(Box(rec, self._make_engine(rec)))
+        # OFF / RETIRED records, beside "boxes" in the same settings table so they survive a restart:
+        # {box name: {"state": "off"|"retired", "reason", "who", "at"}}. A box in a pool never has one.
+        bs = self.get_setting("box_status", {})
+        self.box_status = dict((k, v) for k, v in bs.items() if isinstance(v, dict)) if isinstance(bs, dict) else {}
+        for b in self.boxes:
+            st = self.box_status.get(b.name)
+            if st and st.get("state") == "retired" and b.enabled:
+                for k in boxlib.KINDS:
+                    if b.rec["pools"].get(k):
+                        self.pool_log(b.name, k, False, "renderpool start", "retired: " + (st.get("reason") or ""))
+                    b.rec["pools"][k] = False
+                self._save_boxes()
+            elif st and st.get("state") != "retired" and b.enabled:
+                del self.box_status[b.name]
+        self._save_box_status()
         self.pool_log("-", "-", None, "renderpool start", " ".join(
             "%s=%s" % (b.name, ",".join(k for k in boxlib.KINDS if b.rec["pools"].get(k)) or "none") for b in self.boxes))
         self.events = {}          # item id -> Event, set when the item reaches a final state
@@ -684,6 +701,63 @@ class Broker(object):
                 return x
         return None
 
+    # -- OFF / RETIRED -------------------------------------------------------------------------
+    REASON_MAX = 200
+    BY_MAX = 40
+
+    @staticmethod
+    def _clean_text(v, what, most):
+        """-> None (not given) or the one-line text; ValueError when it is not text or too long."""
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("%s must be text" % what)
+        v = " ".join(v.split())
+        if len(v) > most:
+            raise ValueError("%s must be at most %d characters" % (what, most))
+        return v
+
+    def _by(self, a):
+        """-> who made a change: the caller's own name ("by") when given, else the transport's who."""
+        return self._clean_text(a.get("by"), "by", self.BY_MAX) or getattr(self, "_who", "") or "?"
+
+    def _save_box_status(self):
+        self.set_setting("box_status", self.box_status)
+
+    def is_retired(self, name):
+        return (self.box_status.get(name) or {}).get("state") == "retired"
+
+    def _sync_box_status(self, b, reason=None, who=""):
+        """After a pool change: a box in a pool has no OFF record; a box in no pool keeps its record, or gets an
+        OFF one (with this reason, who and when) when it has none or a new reason was given."""
+        st = self.box_status.get(b.name)
+        if b.enabled:
+            if st is not None and st.get("state") != "retired":
+                del self.box_status[b.name]
+        elif st is None or (reason is not None and st.get("state") != "retired"):
+            self.box_status[b.name] = {"state": "off", "reason": reason or "", "who": who or "?", "at": time.time()}
+        self._save_box_status()
+
+    def box_status_of(self, b):
+        """-> (status, label). status: "up" | "DOWN" (in a pool and failing its probe) | "OFF" (in no pool, on
+        purpose) | "RETIRED". DOWN is never used for a box in no pool."""
+        st = self.box_status.get(b.name) or {}
+        if st.get("state") == "retired":
+            return "RETIRED", "RETIRED (%s)" % (st.get("reason") or "no reason recorded")
+        if not b.enabled:
+            if st.get("state") == "off":
+                tail = " ".join(x for x in (st.get("who") or "",
+                                            time.strftime("%Y-%m-%d", time.localtime(st["at"])) if st.get("at") else "") if x)
+                return "OFF", "OFF (%s)" % ", ".join(x for x in (st.get("reason") or "no reason given", tail) if x)
+            return "OFF", "OFF (no reason recorded)"
+        return ("up", "up") if b.up else ("DOWN", "DOWN")
+
+    def last_jobs(self, b, n=3):
+        """-> the states (done/failed) of the box's last n finished jobs, newest first. Reads backend + state only."""
+        return [r[0] for r in self.db.execute(
+            "SELECT state FROM items WHERE backend=? AND state IN ('done','failed') ORDER BY finished DESC LIMIT ?",
+            (b.name, int(n))).fetchall()]
+
     def _make_engine(self, rec):
         name = rec["name"]
 
@@ -722,12 +796,19 @@ class Broker(object):
     def start(self):
         """One HTTP server per listen address, all on one port, all sharing this broker."""
         port = int(self.cfg["port"])
+        missing = []
         for ip in self.cfg["listen"]:
-            srv = _server_class(ip)((ip, port), Handler)
-            srv.daemon_threads = True
-            srv.broker = self
+            try:
+                srv = self._bind(ip, port)
+            except OSError as e:
+                if e.errno != errno.EADDRNOTAVAIL:   # a port in use stays fatal: never two RenderPools
+                    raise
+                missing.append(ip)
+                continue
             port = srv.server_address[1]   # with port 0 the first bind picks it; the rest reuse it
             self.httpds.append(srv)
+        if not self.httpds:
+            raise OSError(errno.EADDRNOTAVAIL, "none of the listen addresses exist yet: %s" % ", ".join(missing))
         self.httpd = self.httpds[0]
         self.port = port
         try:
@@ -744,7 +825,41 @@ class Broker(object):
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self.threads.append(t)
+        if missing:
+            self.log("listen: %s not on this host yet; serving on the rest and retrying" % ", ".join(missing))
+            t = threading.Thread(target=self._bind_late, args=(missing,), daemon=True)
+            t.start()
+            self.threads.append(t)
         return self
+
+    def _bind(self, ip, port):
+        srv = _server_class(ip)((ip, port), Handler)
+        srv.daemon_threads = True
+        srv.broker = self
+        return srv
+
+    def _bind_late(self, missing):
+        """After a reboot the tailnet or LAN address can appear later than we start.
+        Keep trying each missing address and serve on it once it exists."""
+        while missing and not self.stop_event.wait(LISTEN_RETRY_S):
+            for ip in list(missing):
+                try:
+                    srv = self._bind(ip, self.port)
+                except OSError as e:
+                    if e.errno != errno.EADDRNOTAVAIL:
+                        self.log("listen: %s failed, not retried: %s" % (ip, e))
+                        missing.remove(ip)
+                    continue
+                missing.remove(ip)
+                with self.wake:
+                    if self.stopping:
+                        srv.server_close()
+                        return
+                    self.httpds.append(srv)
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    t.start()
+                    self.threads.append(t)
+                self.log("listen: now also on %s port %d" % (ip, self.port))
 
     def stop(self):
         with self.wake:
@@ -1408,8 +1523,13 @@ class Broker(object):
         never touched. -> number of jobs deleted."""
         if scope not in self.CLEAR_SCOPES:
             raise ValueError("scope must be one of %s" % ", ".join(self.CLEAR_SCOPES))
+        reply_files = []
         with self.lock:
-            sql = "SELECT id, output, thumb FROM items WHERE state IN (%s)" % ",".join("?" * len(TERMINAL))
+            # rf = the row's kept reply lives in replies/<id>.bin (a short REPLY_FILE_TAG marker, the same
+            # test purge_replies uses). Deleting the row without the file left the file forever: nothing else
+            # names it once the row is gone.
+            sql = ("SELECT id, output, thumb, (resp_body IS NOT NULL AND length(resp_body)<64) AS rf FROM items "
+                   "WHERE state IN (%s)" % ",".join("?" * len(TERMINAL)))
             args = list(TERMINAL)
             kf = list(self.cfg.get("keep_forever_for") or [])
             if scope != "all":
@@ -1426,7 +1546,14 @@ class Broker(object):
                 self._remove_output(r["output"])
                 self._remove_output(r["thumb"])
                 self.db.execute("DELETE FROM items WHERE id=?", (r["id"],))
-            return len(rows)
+                if r["rf"]:
+                    reply_files.append(r["id"])
+        for item_id in reply_files:   # file I/O outside the lock, as purge_replies does
+            try:
+                os.remove(os.path.join(self._replies_dir(), "%d.bin" % item_id))
+            except OSError:
+                pass
+        return len(rows)
 
     def gallery(self, scope="all", seat="", group="", limit=500, kind=""):
         """Stored pictures, newest first, for the gallery page: no prompts, only who/what/when and the
@@ -1522,6 +1649,7 @@ class Broker(object):
                 if b.needs_you:
                     self.log("box %s no longer needs you" % b.name)
                 b.up = True
+                b.down_since = None
                 b.relaunched = False
                 b.needs_you = False
                 b.api_down_since = None
@@ -1529,6 +1657,8 @@ class Broker(object):
                 self.wake.notify_all()
                 return True
             b.up = False
+            if b.down_since is None:
+                b.down_since = now
             b.next_probe = now + float(self.cfg["down_retry_s"])
             if running is True:
                 if b.api_down_since is None:
@@ -1576,6 +1706,10 @@ class Broker(object):
         with self.wake:
             b.relaunching = False
             b.up = ok
+            if ok:
+                b.down_since = None
+            elif b.down_since is None:
+                b.down_since = time.time()
             b.next_probe = time.time() + float(self.cfg["probe_interval_s"] if ok else self.cfg["down_retry_s"])
             self.wake.notify_all()
 
@@ -1929,7 +2063,8 @@ class Broker(object):
             self.db.execute("UPDATE items SET pin=? WHERE id=?", (name, row["id"]))
             return 200, {"ok": True, "item": row["id"], "pin": name}
         if verb == "backend":  # the old on/off switch = the image pool
-            return self._control("pool", {"box": a["name"], "kind": "image", "on": a["enabled"]})
+            return self._control("pool", {"box": a["name"], "kind": "image", "on": a["enabled"],
+                                          "reason": a.get("reason"), "by": a.get("by")})
         if verb == "pool":
             b = self.box(a["box"])
             if b is None:
@@ -1938,22 +2073,35 @@ class Broker(object):
             if kind not in boxlib.KINDS:
                 return 400, {"error": "kind must be image or video"}
             on = bool(a["on"])
+            reason = self._clean_text(a.get("reason"), "reason", self.REASON_MAX)
+            by = self._by(a)
             if on and kind not in b.rec["abilities"]:
                 return 400, {"error": "box %s has no %s ability, so it cannot join the %s pool" % (b.name, kind, kind)}
+            if on and self.is_retired(b.name):
+                return 409, {"error": "box %s is retired (%s); un-retire it first (ctl unretire %s)"
+                             % (b.name, self.box_status[b.name].get("reason") or "no reason", b.name)}
             was_out = not b.enabled
             if bool(b.rec["pools"].get(kind)) != on:
-                self.pool_log(b.name, kind, on, getattr(self, "_who", ""))
+                self.pool_log(b.name, kind, on, getattr(self, "_who", "") + ("" if by == getattr(self, "_who", "") else " by " + by),
+                              reason or "")
+            elif reason is not None and not on:
+                self.pool_log(b.name, kind, False, getattr(self, "_who", "") + ("" if by == getattr(self, "_who", "") else " by " + by),
+                              "reason: " + reason)
             b.rec["pools"][kind] = on
             self._save_boxes()
+            self._sync_box_status(b, reason, by)
             if on:
                 b.next_probe = 0.0
                 b.relaunched = False
                 if was_out and b.current is None:
                     # nothing re-read this box while it was in no pool: probe it (and read its power) before use
                     b.up = False
+                    b.down_since = None
                     b.on_ac = None
                     b.power_checked = 0.0
-            return 200, {"ok": True, "box": b.name, "pools": dict(b.rec["pools"])}
+            return 200, {"ok": True, "box": b.name, "pools": dict(b.rec["pools"]), "status": self.box_status_of(b)[1]}
+        if verb in ("retire", "unretire"):
+            return self._retire(verb, a)
         if verb in ("box-add", "box-edit"):
             return self._box_save(verb, a)
         if verb == "box-order":
@@ -1974,6 +2122,8 @@ class Broker(object):
             self._stop_tunnel(b)
             self.boxes.remove(b)
             self._save_boxes()
+            if self.box_status.pop(b.name, None) is not None:
+                self._save_box_status()
             return 200, {"ok": True, "removed": b.name}
         if verb == "refresh-models":
             for b in self.boxes:
@@ -1989,6 +2139,35 @@ class Broker(object):
             except ValueError as e:
                 return 400, {"error": str(e)}
         return 404, {"error": "unknown verb %r" % verb}
+
+    def _retire(self, verb, a):
+        """retire {box, reason, by?}: out of every pool and every capacity count until un-retired, shown as
+        RETIRED (reason). unretire {box, by?}: back to OFF (in no pool); put it in a pool to use it."""
+        b = self.box(a.get("box") or a.get("name") or "")
+        if b is None:
+            return 404, {"error": "unknown box %r" % (a.get("box") or a.get("name"))}
+        by = self._by(a)
+        who = getattr(self, "_who", "") + ("" if by == getattr(self, "_who", "") else " by " + by)
+        st = self.box_status.get(b.name) or {}
+        if verb == "retire":
+            reason = self._clean_text(a.get("reason"), "reason", self.REASON_MAX)
+            if not reason:
+                return 400, {"error": "retire needs a reason"}
+            for k in boxlib.KINDS:
+                if b.rec["pools"].get(k):
+                    self.pool_log(b.name, k, False, who, "retired")
+                b.rec["pools"][k] = False
+            self._save_boxes()
+            self.box_status[b.name] = {"state": "retired", "reason": reason, "who": by, "at": time.time()}
+            self.pool_log(b.name, "all", False, who, "RETIRED: " + reason)
+        else:
+            if st.get("state") != "retired":
+                return 409, {"error": "box %s is not retired" % b.name}
+            self.box_status[b.name] = {"state": "off", "reason": "un-retired (was: %s)" % (st.get("reason") or "?"),
+                                       "who": by, "at": time.time()}
+            self.pool_log(b.name, "all", None, who, "UN-RETIRED")
+        self._save_box_status()
+        return 200, {"ok": True, "box": b.name, "status": self.box_status_of(b)[1]}
 
     def _box_order(self, names):
         """Put the boxes in the order the Engines page was dragged into. Every box once, nothing else."""
@@ -2027,6 +2206,9 @@ class Broker(object):
         pt = self.cfg.get("prompt_test")
         if isinstance(pt, dict) and pt.get("box") == old:
             pt["box"] = new
+        if old in self.box_status:
+            self.box_status[new] = self.box_status.pop(old)
+            self._save_box_status()
         self._save_boxes()
         self.log("box %s renamed to %s by %s" % (old, new, getattr(self, "_who", "") or "?"))
         return 200, {"ok": True, "box": new, "was": old}
@@ -2048,6 +2230,8 @@ class Broker(object):
             if o is not existing and not errs and boxlib.ports(o.rec) & boxlib.ports(rec):
                 errs.append("port %s is already used by box %s" % (
                     ", ".join(str(x) for x in sorted(boxlib.ports(o.rec) & boxlib.ports(rec))), o.name))
+        if not errs and self.is_retired(rec["name"]) and any(rec["pools"].values()):
+            errs.append("box %s is retired; un-retire it before putting it in a pool" % rec["name"])
         if errs:
             return 400, {"error": "box not saved: " + "; ".join(errs), "errors": errs}
         existing_pools = dict(existing.rec["pools"]) if existing is not None else {}
@@ -2075,6 +2259,7 @@ class Broker(object):
         b.next_probe = 0.0
         b.relaunched = False
         self._save_boxes()
+        self._sync_box_status(b, None, getattr(self, "_who", ""))
         return 200, {"ok": True, "box": rec["name"]}
 
     def boxes_detail(self):
@@ -2092,6 +2277,17 @@ class Broker(object):
                                     for m in sorted(b.models or [])]
                 d["models_error"] = b.models_error
                 d["invalid"] = []
+                # health: what a health monitor reads
+                d["status"], d["status_label"] = self.box_status_of(b)
+                d["enabled"] = b.enabled
+                d["up"] = b.up
+                d["busy"] = b.current is not None
+                d["down_since"] = b.down_since
+                d["needs_you"] = b.needs_you
+                st = self.box_status.get(b.name)
+                d["off"] = dict(st) if st and st.get("state") == "off" else None
+                d["retired"] = dict(st) if st and st.get("state") == "retired" else None
+                d["last_jobs"] = self.last_jobs(b)
                 out.append(d)
             for x in self.invalid:
                 d = dict(x["rec"]) if isinstance(x["rec"], dict) else {"name": repr(x["rec"])}
@@ -2099,7 +2295,7 @@ class Broker(object):
                 d["models_held"] = []
                 d["models_error"] = ""
                 out.append(d)
-            return {"boxes": out, "engines": list(ENGINE_NAMES), "kinds": list(boxlib.KINDS),
+            return {"now": time.time(), "boxes": out, "engines": list(ENGINE_NAMES), "kinds": list(boxlib.KINDS),
                     "apps": list(boxlib.APPS), "oses": list(boxlib.OSES),
                     "cleared_models": [dict(m) for m in self.cfg["cleared_models"]]}
 
@@ -2197,6 +2393,8 @@ class Broker(object):
                     "note": r.get("note", ""), "enabled": b.enabled, "up": b.up, "relaunching": b.relaunching,
                     "on_ac": (b.on_ac is True) if r["laptop"] else None, "needs_you": b.needs_you,
                     "state_text": b.state_text(self),
+                    "status": self.box_status_of(b)[0], "status_label": self.box_status_of(b)[1],
+                    "down_since": b.down_since,
                     "busy": b.current is not None, "current": b.current,
                     "elapsed": round(now - b.current_started, 1) if b.current_started else None,
                     "models": sorted(b.models) if b.models is not None else None,
@@ -2237,7 +2435,8 @@ class Broker(object):
         "no box can run this" is a 422 on the POST, never a down root."""
         with self.lock:
             boxes = [{"name": b.name, "pools": dict(b.rec["pools"]), "up": b.up and not b.relaunching,
-                      "busy": b.current is not None, "state_text": b.state_text(self)} for b in self.boxes]
+                      "busy": b.current is not None, "state_text": b.state_text(self),
+                      "status": self.box_status_of(b)[1]} for b in self.boxes]
             queued = len(self.queued_ids())
         up = [b["name"] for b in boxes if any(b["pools"].values()) and b["up"]]
         return 200, {"service": "renderpool", "version": VERSION, "boxes_up": up, "boxes": boxes, "queued": queued}
@@ -2248,6 +2447,9 @@ class Broker(object):
 
 
 # ---------------------------------------------------------------------------------------------- HTTP
+
+LISTEN_RETRY_S = 10   # how often a listen address missing at start is tried again
+
 
 def _server_class(ip):
     if ":" not in ip:
@@ -2571,10 +2773,21 @@ def ctl_main(argv):
     sp = sub.add_parser("backend", help="same as: pool NAME image on|off")
     sp.add_argument("name")
     sp.add_argument("onoff", choices=("on", "off"))
+    sp.add_argument("--reason", help="why it is off (shown as OFF (reason, who date) instead of DOWN)")
+    sp.add_argument("--by", help="who decided (a name); default: ctl $USER")
     sp = sub.add_parser("pool")
     sp.add_argument("box")
     sp.add_argument("kind", choices=("image", "video"))
     sp.add_argument("onoff", choices=("on", "off"))
+    sp.add_argument("--reason", help="why it is off (shown as OFF (reason, who date) instead of DOWN)")
+    sp.add_argument("--by", help="who decided (a name); default: ctl $USER")
+    sp = sub.add_parser("retire", help="keep a box out of every pool and capacity count, shown as RETIRED (reason)")
+    sp.add_argument("box")
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--by")
+    sp = sub.add_parser("unretire", help="undo retire: the box is OFF (in no pool) until you put it in one")
+    sp.add_argument("box")
+    sp.add_argument("--by")
     sub.add_parser("refresh-models")
     sub.add_parser("group").add_argument("name")
     sp = sub.add_parser("bump", help="move every queued job with this seat/source/model/group to the front (or --to back)")
@@ -2619,10 +2832,15 @@ def ctl_main(argv):
                                          headers=_auth_headers())
             with urllib.request.urlopen(req, timeout=10) as r:
                 code, st = r.status, json.loads(r.read().decode("utf-8"))
-        elif a.verb == "backend":
-            code, st = api(url, "pool", {"box": a.name, "kind": "image", "on": a.onoff == "on"})
-        elif a.verb == "pool":
-            code, st = api(url, "pool", {"box": a.box, "kind": a.kind, "on": a.onoff == "on"})
+        elif a.verb in ("backend", "pool"):
+            args = {"box": a.name if a.verb == "backend" else a.box, "kind": "image" if a.verb == "backend" else a.kind,
+                    "on": a.onoff == "on"}
+            args.update((k, getattr(a, k)) for k in ("reason", "by") if getattr(a, k) is not None)
+            code, st = api(url, "pool", args)
+        elif a.verb in ("retire", "unretire"):
+            args = {"box": a.box}
+            args.update((k, getattr(a, k, None)) for k in ("reason", "by") if getattr(a, k, None) is not None)
+            code, st = api(url, a.verb, args)
         else:
             code, st = api(url, a.verb, {})
     except (urllib.error.URLError, OSError) as e:
@@ -2636,8 +2854,10 @@ def ctl_main(argv):
                                 ("  paused groups: " + ", ".join(st["paused_groups"])) if st["paused_groups"] else ""))
     for b in st["boxes"]:
         pools = ",".join(k for k in ("image", "video") if b["pools"].get(k)) or "no pool"
+        # DOWN only for a box in a pool failing its probe; a box in no pool is OFF (reason) or RETIRED
+        label = b.get("status_label") or ("up" if b["up"] else "DOWN")
         print("  box %-10s %-12s %-4s %s%s" % (
-            b["name"], pools, "up" if b["up"] else "DOWN",
+            b["name"], pools, label,
             ("drawing #%s (%ss)" % (b["current"], b["elapsed"])) if b["busy"] else "idle",
             ("  models: %d" % len(b["models"])) if b["models"] is not None else "  models: any"))
     if a.verb == "status":
@@ -2686,7 +2906,7 @@ def serve_main(argv):
         ov["verbose"] = True
     cfg = load_config(a.config, ov)
     broker = Broker(cfg).start()
-    sys.stderr.write("renderpool %s listening on %s port %d  (page: /renderpool/)\n" % (VERSION, ", ".join(cfg["listen"]), broker.port))
+    sys.stderr.write("renderpool %s listening on %s port %d  (page: /renderpool/)\n" % (VERSION, ", ".join(h.server_address[0] for h in broker.httpds), broker.port))
     try:
         while True:
             time.sleep(3600)

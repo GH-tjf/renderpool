@@ -4,6 +4,7 @@
 Run:  python3 -m unittest -v test_renderpool.py   (from this folder, or pass the path)
 """
 import base64
+import errno
 import json
 import os
 import shlex
@@ -1532,6 +1533,44 @@ class TestQueue(Base):
         with urllib.request.urlopen("http://[::1]:%d/renderpool/api/state" % b.port, timeout=5) as r:
             self.assertTrue(json.loads(r.read())["paused"])               # one broker behind both
 
+    def _bind_fake(self, gone, err):
+        real = renderpool.Broker._bind
+
+        def bind(broker, ip, port):
+            if ip in gone:
+                raise OSError(err, "test")
+            return real(broker, "127.0.0.1" if ip == "100.64.0.9" else ip, 0 if ip == "100.64.0.9" else port)
+        self.addCleanup(setattr, renderpool.Broker, "_bind", real)
+        self.addCleanup(setattr, renderpool, "LISTEN_RETRY_S", renderpool.LISTEN_RETRY_S)
+        renderpool.Broker._bind = bind
+        renderpool.LISTEN_RETRY_S = 0.05
+
+    def test_listen_address_missing_at_start_is_added_later(self):
+        gone = {"100.64.0.9"}
+        self._bind_fake(gone, errno.EADDRNOTAVAIL)
+        f = self.fake()
+        b = self.broker([{"name": "a", "url": f.url}], listen=["100.64.0.9", "127.0.0.1"])
+        self.assertEqual(len(b.httpds), 1)                                # up on loopback, not dead
+        self.assertFalse(self.state()["paused"])
+        time.sleep(0.2)
+        self.assertEqual(len(b.httpds), 1)
+        gone.clear()                                                      # the tailnet comes up
+        end = time.time() + 5
+        while len(b.httpds) < 2 and time.time() < end:
+            time.sleep(0.02)
+        self.assertEqual(len(b.httpds), 2)
+        late = "http://127.0.0.1:%d/renderpool/api/state" % b.httpds[1].server_address[1]
+        with urllib.request.urlopen(late, timeout=5) as r:
+            self.assertFalse(json.loads(r.read())["paused"])
+
+    def test_listen_port_in_use_or_no_address_is_fatal(self):
+        f = self.fake()
+        for gone, err in (({"100.64.0.9"}, errno.EADDRINUSE), ({"100.64.0.9", "127.0.0.1"}, errno.EADDRNOTAVAIL)):
+            self._bind_fake(gone, err)
+            with self.assertRaises(OSError) as c:
+                self.broker([{"name": "a", "url": f.url}], listen=["127.0.0.1", "100.64.0.9"])
+            self.assertEqual(c.exception.errno, err)
+
     # ------------------------------------------------------------------ Task 9: the page
 
     def test_page_has_pools_and_boxes_tabs(self):
@@ -2502,6 +2541,21 @@ class TestAsync(Base):
         b.purge_replies()
         self.assertFalse(os.path.exists(path))                     # purge removes the file too
         self.assertEqual(self.get("/renderpool/api/result/%d" % item)[0], 410)
+
+    def test_clear_history_removes_a_kept_reply_file(self):
+        f = self.fake(0.02)
+        b = self.broker([{"name": "a", "url": f.url}], reply_file_min_bytes=1)
+        st, body, h = self.post_full("cleared", headers={"X-RenderPool-Key": "c1"})
+        self.assertEqual(st, 200)
+        item = int(h["X-RenderPool-Item"])
+        path = os.path.join(self.tmp, "state", "replies", "%d.bin" % item)
+        self.assertTrue(os.path.isfile(path))                      # kept as a file (inside key_replay_s)
+        self.assertGreaterEqual(b.clear_history(), 1)
+        with b.lock:
+            self.assertIsNone(b.db.execute("SELECT id FROM items WHERE id=?", (item,)).fetchone())
+        self.assertFalse(os.path.exists(path))                     # the row's file goes with the row
+        b.purge_replies()
+        self.assertFalse(os.path.exists(path))
 
     def test_reply_file_small_reply_stays_a_row(self):
         f = self.fake(0.02)

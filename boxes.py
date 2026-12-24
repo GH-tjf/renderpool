@@ -148,7 +148,10 @@ def validate(rec, engines=("a1111",), cleared=None):
         errs.append("laptop must be true or false")
     mm = rec.get("model_map")
     if not isinstance(mm, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not MODEL_ID_RE.match(k)
-                                       or ".." in k.split("/") or not MODEL_FILE_RE.match(v) for k, v in mm.items()):
+                                       or ".." in k.split("/") or not MODEL_FILE_RE.match(v)
+                                       # a VALUE is a file name too - "."/".." name a
+                                       # directory and a leading "-" reads as an option on a command line.
+                                       or v in (".", "..") or v.startswith("-") for k, v in mm.items()):
         errs.append("model_map must map model file names to model file names")
     elif cleared is not None:
         for k, v in sorted(mm.items()):

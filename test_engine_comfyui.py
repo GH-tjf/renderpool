@@ -270,6 +270,49 @@ class TestComfyUIEngine(unittest.TestCase):
         bad = json.dumps({"model": "k.safetensors", "denoising_strength": 1.5}).encode()
         self.assertEqual(eng.run("img2img", bad, 5)[0], 400)
 
+    # -- edits: reference canvas, strength, masks ---------------------------
+    def test_klein3_edit_at_denoise_1_keeps_the_canvas_as_a_reference(self):
+        f, eng = self.fake(png_out=True)
+        p = base64.b64encode(PNG).decode()
+        self.assertEqual(eng.run("img2img", json.dumps({"model": "k.safetensors", "prompt": "x", "width": 64, "height": 64,
+                                                        "init_images": [p], "denoising_strength": 1.0}).encode(), 30)[0], 200)
+        g = f.prompts[-1]
+        self.assertEqual(g["6"]["class_type"], "EmptyFlux2LatentImage")
+        self.assertEqual(g["7"]["inputs"]["positive"], ["r0r", 0])          # the canvas is reference 0
+
+    def test_strength_is_read_when_denoising_strength_is_absent(self):
+        f, eng = self.fake(png_out=True)
+        p = base64.b64encode(PNG).decode()
+        self.assertEqual(eng.run("img2img", json.dumps({"model": "k.safetensors", "prompt": "x", "width": 64, "height": 64,
+                                                        "init_images": [p], "strength": 0.4}).encode(), 30)[0], 200)
+        self.assertEqual(f.prompts[-1]["7"]["inputs"]["denoise"], 0.4)
+        self.assertEqual(eng.run("img2img", json.dumps({"model": "k.safetensors", "prompt": "x", "width": 64, "height": 64,
+                                                        "init_images": [p], "strength": 0.4,
+                                                        "denoising_strength": 0.7}).encode(), 30)[0], 200)
+        self.assertEqual(f.prompts[-1]["7"]["inputs"]["denoise"], 0.7)     # the explicit name wins
+
+    def test_mask_repaints_only_the_masked_area_in_every_recipe(self):
+        f, eng = self.fake(png_out=True)
+        p = base64.b64encode(PNG).decode()
+        for m in ("k.safetensors", "flux-2-klein-4b.safetensors"):
+            self.assertEqual(eng.run("img2img", json.dumps({"model": m, "prompt": "x", "width": 64, "height": 64,
+                                                            "init_images": [p], "mask": p,
+                                                            "denoising_strength": 1.0}).encode(), 30)[0], 200, m)
+            g = f.prompts[-1]
+            self.assertEqual(g["6"]["class_type"], "SetLatentNoiseMask", m)
+            self.assertEqual(g["6"]["inputs"]["samples"], ["6e", 0])
+            self.assertEqual(g["mm"]["inputs"]["channel"], "red")
+            self.assertNotIn("mi", g)
+            self.assertIn("r0r", g)                                         # canvas also the first reference
+        self.assertEqual(eng.run("img2img", json.dumps({"model": "k.safetensors", "prompt": "x", "width": 64, "height": 64,
+                                                        "init_images": [p], "mask": p, "inpainting_mask_invert": 1,
+                                                        "denoising_strength": 0.8}).encode(), 30)[0], 200)
+        g = f.prompts[-1]
+        self.assertEqual(g["mm"]["inputs"]["image"], ["mi", 0])
+        self.assertEqual(g["7"]["inputs"]["denoise"], 0.8)
+        bad = json.dumps({"model": "k.safetensors", "prompt": "x", "mask": p}).encode()
+        self.assertEqual(eng.run("img2img", bad, 5)[0], 400)               # a mask with no starting picture
+
     # -- picture and clip recipes ------------------------------------------
     def test_flux2_klein_has_its_own_recipe(self):
         f, eng = self.fake(png_out=True)

@@ -89,14 +89,14 @@ def main(argv):
         print("clip failed: %s" % type(e).__name__, file=sys.stderr)
     finally:
         # put the engine back the way it was: our model out (unless it was already there), the others back in
-        try:
-            if model not in before:
-                call(base, "/v1/unload-model", {"model": model}, timeout=120)
-            for m in before:
-                if m != model:
-                    call(base, "/v1/load-model", {"model": m}, timeout=LOAD_TIMEOUT_S)
-        except Exception as e:  # noqa: BLE001
-            print("restore failed: %s" % type(e).__name__, file=sys.stderr)
+        # each step on its own, so one failed reload no longer leaves every later model unloaded
+        steps = ([("/v1/unload-model", model, 120)] if model not in before else []) + \
+            [("/v1/load-model", m, LOAD_TIMEOUT_S) for m in before if m != model]
+        for path, m, t in steps:
+            try:
+                call(base, path, {"model": m}, timeout=t)
+            except Exception as e:  # noqa: BLE001
+                print("restore failed: %s %s: %s" % (path.rsplit("/", 1)[-1], m, type(e).__name__), file=sys.stderr)
     if rc:
         return rc
     with open(out + ".body", "wb") as f:

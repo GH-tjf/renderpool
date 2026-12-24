@@ -366,13 +366,15 @@ h2 .act { float: right; text-transform: none; letter-spacing: 0; font-size: 12px
         esc(b.note || (b.app === "drawthings" ? "Draw Things" : "A1111-style app")) +
         (b.laptop ? " · laptop" : "") + "</div></div>"));
       ["image", "video"].forEach(function (k) {
-        var can = b.abilities.indexOf(k) >= 0;
+        var can = b.abilities.indexOf(k) >= 0 && b.status !== "RETIRED";
         var c = el('<label class="cell"><input type="checkbox"' + (b.pools[k] ? " checked" : "") + (can ? "" : " disabled") +
-          ' title="' + (can ? k + " pool" : "this engine cannot do " + k) + '"></label>');
+          ' title="' + (can ? k + " pool" : (b.status === "RETIRED" ? "retired: un-retire it first (ctl unretire)" : "this engine cannot do " + k)) + '"></label>');
         c.querySelector("input").onchange = function (e) { api("pool", {box: b.name, kind: k, on: e.target.checked}); };
         g.appendChild(c);
       });
       var txt = b.state_text, cur = b.current != null ? byId[b.current] : null;
+      // a box in no pool shows OFF (reason, who date) or RETIRED (reason), never offline/DOWN
+      if (!b.busy && (b.status === "OFF" || b.status === "RETIRED") && b.status_label) txt = b.status_label;
       if (txt === "drawing" && cur) txt = 'drawing "' + (cur.label || ("#" + cur.id)) + '" ' + secs(b.elapsed);
       g.appendChild(el('<div class="cell"><span class="st ' + esc(stClass(b.state_text)) + '">' + esc(txt) + "</span>" +
         (b.models_error && !b.up && b.state_text !== "unchecked" ? ' <span class="muted small err">' + esc(b.models_error) + "</span>" : "") + "</div>"));

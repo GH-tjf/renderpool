@@ -29,6 +29,7 @@ starting picture (denoising_strength); init_images[1:] then moodboard_images bec
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -233,8 +234,29 @@ def _ref_chain(g, pos, ref_names, vae):
     return pos
 
 
+def _init_latent(g, init_name, w, h, vae, mask_name=None, invert=False):
+    """VAE-encode the starting picture into g["6"] (scaled to w x h); with a mask (white = repaint, unless invert) the
+    latent carries it as a noise mask, so the sampler repaints only that area and keeps the rest."""
+    g["il"] = {"class_type": "LoadImage", "inputs": {"image": init_name}}
+    g["is"] = {"class_type": "ImageScale", "inputs": {"image": ["il", 0], "upscale_method": "lanczos",
+                                                      "width": w, "height": h, "crop": "center"}}
+    g["6e"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["is", 0], "vae": vae}}
+    if not mask_name:
+        g["6"] = g.pop("6e")
+        return
+    g["ml"] = {"class_type": "LoadImage", "inputs": {"image": mask_name}}
+    g["msc"] = {"class_type": "ImageScale", "inputs": {"image": ["ml", 0], "upscale_method": "nearest-exact",
+                                                       "width": w, "height": h, "crop": "center"}}
+    src = ["msc", 0]
+    if invert:
+        g["mi"] = {"class_type": "ImageInvert", "inputs": {"image": src}}
+        src = ["mi", 0]
+    g["mm"] = {"class_type": "ImageToMask", "inputs": {"image": src, "channel": "red"}}
+    g["6"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["6e", 0], "mask": ["mm", 0]}}
+
+
 def build_flux2_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=1.0, ref_names=(),
-                      prefix="renderpool/img"):
+                      prefix="renderpool/img", mask_name=None, mask_invert=False):
     """-> a FLUX.2 klein picture graph (ComfyUI's image_flux2_klein_image_edit_4b_distilled template: CFGGuider 1,
     euler, Flux2Scheduler, ReferenceLatent refs). A starting picture below denoise 1 is img2img: the schedule is
     stretched to steps/denoise and SplitSigmasDenoise keeps its low end, so the caller's step count still runs.
@@ -262,21 +284,22 @@ def build_flux2_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=1
         g["13"] = {"class_type": "Flux2Scheduler", "inputs": {"steps": total, "width": w, "height": h}}
         g["13s"] = {"class_type": "SplitSigmasDenoise", "inputs": {"sigmas": ["13", 0], "denoise": float(denoise)}}
         sigmas = ["13s", 1]
-        g["il"] = {"class_type": "LoadImage", "inputs": {"image": init_name}}
-        g["is"] = {"class_type": "ImageScale", "inputs": {"image": ["il", 0], "upscale_method": "lanczos",
-                                                          "width": w, "height": h, "crop": "center"}}
-        g["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["is", 0], "vae": ["3", 0]}}
+        _init_latent(g, init_name, w, h, ["3", 0], mask_name, mask_invert)
     else:
         g["13"] = {"class_type": "Flux2Scheduler", "inputs": {"steps": int(steps), "width": w, "height": h}}
         sigmas = ["13", 0]
-        g["6"] = {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}}
+        if init_name and mask_name:   # inpaint at denoise 1: canvas is a reference AND the masked latent
+            _init_latent(g, init_name, w, h, ["3", 0], mask_name, mask_invert)
+        else:
+            g["6"] = {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}}
     g["15"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["14", 0], "guider": ["11", 0],
                                                                  "sampler": ["12", 0], "sigmas": sigmas,
                                                                  "latent_image": ["6", 0]}}
     return g
 
 
-def build_zimage_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=1.0, prefix="renderpool/img"):
+def build_zimage_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=1.0, prefix="renderpool/img",
+                       mask_name=None, mask_invert=False):
     """-> a Z-Image Turbo picture graph (ComfyUI's image_z_image_turbo template: lumina2 Qwen3-4B encoder, AuraFlow
     shift 3, KSampler res_multistep / simple, cfg 1). A starting picture is img2img at the caller's denoise."""
     w, h = snap32(w), snap32(h)
@@ -291,10 +314,7 @@ def build_zimage_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
     }
     if init_name:
-        g["il"] = {"class_type": "LoadImage", "inputs": {"image": init_name}}
-        g["is"] = {"class_type": "ImageScale", "inputs": {"image": ["il", 0], "upscale_method": "lanczos",
-                                                          "width": w, "height": h, "crop": "center"}}
-        g["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["is", 0], "vae": ["3", 0]}}
+        _init_latent(g, init_name, w, h, ["3", 0], mask_name, mask_invert)
     else:
         g["6"] = {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}}
         denoise = 1.0
@@ -310,15 +330,16 @@ def default_image_steps(unet):
 
 
 def build_image_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=1.0, ref_names=(),
-                      prefix="renderpool/img"):
+                      prefix="renderpool/img", mask_name=None, mask_invert=False):
     """-> a FLUX 3 Klein picture graph (image_flux3_klein_distilled_* templates): text only, or a starting picture
     (img2img, KSampler denoise) and/or reference pictures (ReferenceLatent, chained).
     Other picture families (image_family) get their own recipe: FLUX.2 klein, Z-Image Turbo."""
     fam = image_family(unet)
     if fam == "flux2":
-        return build_flux2_graph(unet, prompt, w, h, steps, seed, init_name, denoise, ref_names, prefix)
+        return build_flux2_graph(unet, prompt, w, h, steps, seed, init_name, denoise, ref_names, prefix,
+                                 mask_name, mask_invert)
     if fam == "zimage":
-        return build_zimage_graph(unet, prompt, w, h, steps, seed, init_name, denoise, prefix)
+        return build_zimage_graph(unet, prompt, w, h, steps, seed, init_name, denoise, prefix, mask_name, mask_invert)
     w, h = snap32(w), snap32(h)
     g = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
@@ -329,6 +350,11 @@ def build_image_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=1
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
     }
     pos = ["4", 0]
+    # A starting picture AT denoise 1 is an edit,
+    # as on Draw Things and in build_flux2_graph - it becomes the first reference instead of being noised away.
+    ref_names = list(ref_names)
+    if init_name and float(denoise) >= 1.0:
+        ref_names = [init_name] + ref_names
     for i, name in enumerate(ref_names):
         li, sc, enc, rl = "r%dl" % i, "r%ds" % i, "r%de" % i, "r%dr" % i
         g[li] = {"class_type": "LoadImage", "inputs": {"image": name}}
@@ -338,11 +364,8 @@ def build_image_graph(unet, prompt, w, h, steps, seed, init_name=None, denoise=1
         g[rl] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": pos, "latent": [enc, 0]}}
         pos = [rl, 0]
     g["5"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}}
-    if init_name:
-        g["il"] = {"class_type": "LoadImage", "inputs": {"image": init_name}}
-        g["is"] = {"class_type": "ImageScale", "inputs": {"image": ["il", 0], "upscale_method": "lanczos",
-                                                          "width": w, "height": h, "crop": "center"}}
-        g["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["is", 0], "vae": ["3", 0]}}
+    if init_name and (float(denoise) < 1.0 or mask_name):
+        _init_latent(g, init_name, w, h, ["3", 0], mask_name, mask_invert)
     else:
         g["6"] = {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}}
         denoise = 1.0
@@ -753,6 +776,25 @@ class ComfyUIEngine(object):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
 
+    class _BadB64(ValueError):
+        """_put_b64 found no base64 or no file of the wanted kind (run_image answers None on it)"""
+
+    def _put_b64(self, b64, kind, label, name, bad, strip=False, wrap=True):
+        """The one decode + _sniff_ext + _upload for an uploaded picture/sound.
+        name: the stored name with %s for the extension; bad: the not-this-kind message; strip: take off a data:
+        prefix; wrap=False: a decode error goes up as raised (run_wan_video, as before)."""
+        try:
+            raw = base64.b64decode(b64.split(",", 1)[1] if strip and str(b64).startswith("data:") else b64,
+                                   validate=False)
+        except (ValueError, TypeError):
+            if not wrap:
+                raise
+            raise self._BadB64("%s is not base64" % label)
+        ext = _sniff_ext(raw, kind)
+        if not ext:
+            raise self._BadB64(bad)
+        return self._upload(raw, name % ext, 60)
+
     def _upload(self, raw, name, timeout):
         """POST /upload/image (ComfyUI's one upload route; it stores audio too) -> the stored name."""
         b = "----renderpool" + uuid.uuid4().hex
@@ -789,7 +831,12 @@ class ComfyUIEngine(object):
         """-> GGUF files (UnetLoaderGGUF, when installed) + full-size files (UNETLoader). Without the H3 Ref2VA
         node only the full-size files count (pictures); a GGUF is only ever an H3 clip here."""
         try:
-            info = json.loads(self._get("/object_info/" + REF_NODE, 10).decode("utf-8"))
+            try:
+                info = json.loads(self._get("/object_info/" + REF_NODE, 10).decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                if e.code != 404:       # this ComfyUI does not have the H3 node: pictures only (as _loader_names)
+                    raise
+                info = {}
             has_ref = REF_NODE in info
             names = set(self._loader_names("UNETLoader"))
             # LTX ships as a whole checkpoint (checkpoints/), the only checkpoint family this engine draws
@@ -839,7 +886,13 @@ class ComfyUIEngine(object):
             prompt = str(d.get("prompt") or "")
             inits = (d.get("init_images") or []) if endpoint == "img2img" else []
             refs = list(inits[1:]) + list(d.get("moodboard_images") or [])
-            denoise = float(d.get("denoising_strength") if d.get("denoising_strength") is not None else 0.75)
+            # Draw Things callers send `strength`; it was ignored here (0.75 kept a quarter of the canvas)
+            ds = d.get("denoising_strength") if d.get("denoising_strength") is not None else d.get("strength")
+            denoise = float(ds if ds is not None else 0.75)
+            mask_b64 = d.get("mask") if endpoint == "img2img" and d.get("mask") not in (None, "") else None
+            mask_invert = d.get("inpainting_mask_invert") not in (None, 0, False, "0")
+            if mask_b64 and not inits:
+                return _err(400, "RenderPool: a mask needs a starting picture (init_images[0])")
             if not 0.0 < denoise <= 1.0:
                 return _err(400, "RenderPool: denoising_strength must be above 0 and at most 1")
             if refs and image_family(unet) == "zimage":
@@ -851,16 +904,19 @@ class ComfyUIEngine(object):
         try:
             def up(b64, n):
                 try:
-                    raw = base64.b64decode(b64.split(",", 1)[1] if str(b64).startswith("data:") else b64, validate=False)
-                except (ValueError, TypeError):
+                    return self._put_b64(b64, "image", n, "renderpool-%s-%s%%s" % (tag, n), "", strip=True)
+                except self._BadB64:
                     return None
-                ext = _sniff_ext(raw, "image")
-                return self._upload(raw, "renderpool-%s-%s%s" % (tag, n, ext), 60) if ext else None
             init_name = None
             if inits:
                 init_name = up(inits[0], "init")
                 if not init_name:
                     return _err(400, "RenderPool: init_images[0] is not a png/jpeg/webp picture")
+            mask_name = None
+            if mask_b64:
+                mask_name = up(mask_b64, "mask")
+                if not mask_name:
+                    return _err(400, "RenderPool: mask is not a png/jpeg/webp picture")
             ref_names = []
             for i, r in enumerate(refs):
                 n = up(r, "ref%d" % i)
@@ -868,7 +924,7 @@ class ComfyUIEngine(object):
                     return _err(400, "RenderPool: reference picture %d is not a png/jpeg/webp picture" % i)
                 ref_names.append(n)
             g = build_image_graph(unet, prompt, w, h, steps, seed, init_name, denoise, ref_names,
-                                  prefix="renderpool/" + tag)
+                                  prefix="renderpool/" + tag, mask_name=mask_name, mask_invert=mask_invert)
             try:
                 pid = json.loads(self._post_json("/prompt", {"prompt": g, "client_id": tag}, 60).decode("utf-8"))["prompt_id"]
             except urllib.error.HTTPError as e:
@@ -966,14 +1022,8 @@ class ComfyUIEngine(object):
         tag = uuid.uuid4().hex[:12]
         try:
             def up(b64, n):
-                try:
-                    raw = base64.b64decode(b64.split(",", 1)[1] if str(b64).startswith("data:") else b64, validate=False)
-                except (ValueError, TypeError):
-                    raise ValueError("%s is not base64" % n)
-                ext = _sniff_ext(raw, "image")
-                if not ext:
-                    raise ValueError("%s is not a png/jpeg/webp picture" % n)
-                return self._upload(raw, "renderpool-%s-%s%s" % (tag, n, ext), 60)
+                return self._put_b64(b64, "image", n, "renderpool-%s-%s%%s" % (tag, n), "%s is not a png/jpeg/webp picture" % n,
+                                     strip=True)
             try:
                 start = up(inits[0], "init") if inits else None
                 end = up(d["last_frame"], "last") if d.get("last_frame") else None
@@ -1012,11 +1062,8 @@ class ComfyUIEngine(object):
         tag = uuid.uuid4().hex[:12]
         try:
             def up(b64, n):
-                raw = base64.b64decode(b64, validate=False)
-                ext = _sniff_ext(raw, "image")
-                if not ext:
-                    raise ValueError("%s is not a png/jpeg/webp picture" % n)
-                return self._upload(raw, "renderpool-%s-%s%s" % (tag, n, ext), 60)
+                return self._put_b64(b64, "image", n, "renderpool-%s-%s%%s" % (tag, n), "%s is not a png/jpeg/webp picture" % n,
+                                     wrap=False)
             try:
                 first = d.get("first_frame") or (d.get("ref_images") or [None])[0]
                 start = up(first, "first_frame") if first else None
@@ -1054,6 +1101,14 @@ class ComfyUIEngine(object):
         if endpoint in ("txt2img", "img2img"):
             if fam:
                 return self.run_dt_clip(endpoint, body, timeout, fam)
+            try:
+                m = str(json.loads(body.decode("utf-8") if isinstance(body, bytes) else body).get("model")).lower()
+            except (ValueError, AttributeError, TypeError):
+                m = ""
+            # a clip file video_family has no recipe for: refuse, never a FLUX graph. a Wan-family
+            # id ("wan" + a digit or separator, at the start or after a non-alphanumeric), not any id containing "wan"
+            if re.search(r"(^|[^a-z0-9])wan[0-9._-]", m):
+                return _err(400, "RenderPool: %s is a clip model this engine has no recipe for" % m)
             return self.run_image(endpoint, body, timeout)
         if fam in WAN_DEFAULTS or fam == "ltx":
             return self.run_wan_video(body, timeout, fam)
@@ -1089,14 +1144,8 @@ class ComfyUIEngine(object):
         tag = uuid.uuid4().hex[:12]
         try:
             def put(b64, kind, label, i):
-                try:
-                    raw = base64.b64decode(b64, validate=False)
-                except (ValueError, TypeError):
-                    raise ValueError("%s is not base64" % label)
-                ext = _sniff_ext(raw, kind)
-                if not ext:
-                    raise ValueError("%s is not a %s file this engine reads" % (label, kind))
-                return self._upload(raw, "renderpool-%s-%s%d%s" % (tag, kind, i, ext), 60)
+                return self._put_b64(b64, kind, label, "renderpool-%s-%s%d%%s" % (tag, kind, i),
+                                     "%s is not a %s file this engine reads" % (label, kind))
             try:
                 img_names = [put(b, "image", "ref_images[%d]" % i, i) for i, b in enumerate(imgs)]
                 aud_names = [put(b, "audio", "ref_audios[%d]" % i, i) for i, b in enumerate(auds)]
@@ -1119,24 +1168,10 @@ class ComfyUIEngine(object):
                 pid = json.loads(self._post_json("/prompt", {"prompt": g, "client_id": tag}, 60).decode("utf-8"))["prompt_id"]
             except urllib.error.HTTPError as e:
                 return e.code, "application/json", e.read()
-            hist = None
-            while True:
-                if time.time() > deadline:
-                    try:
-                        self._post_json("/interrupt", {}, 10)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    raise EngineTimeout("timed out after %ss" % timeout)
-                time.sleep(POLL_S)
-                hist = json.loads(self._get("/history/" + pid, 30).decode("utf-8")).get(pid)
-                st = (hist or {}).get("status") or {}
-                if st.get("completed") or st.get("status_str") == "error":
-                    break
-            st = hist.get("status") or {}
-            if not st.get("completed"):
-                msgs = [m[1] for m in st.get("messages", []) if m and m[0] == "execution_error"]
-                why = (msgs[0].get("node_type", "") + ": " + str(msgs[0].get("exception_message", ""))) if msgs else "error"
-                return _err(500, "RenderPool: ComfyUI failed the clip: %s" % why[:400])
+            hist = self._wait(pid, deadline, timeout)
+            bad = self._failure(hist, "clip")
+            if bad:
+                return bad
             vids = [f for n in (hist.get("outputs") or {}).values() for k in ("videos", "images", "gifs")
                     for f in n.get(k, []) if str(f.get("filename", "")).endswith(".mp4")]
             if not vids:

@@ -447,6 +447,8 @@ class TestInterrupt(unittest.TestCase):
             time.sleep(0.02)
         self.assertTrue(br.interrupt())
         t.join(5)
+        # a hung generate() must fail as a clear timeout, not as a KeyError on out["r"]
+        self.assertFalse(t.is_alive(), "generate() still running 5 s after interrupt() - the job was not stopped")
         st, rep, _ = out["r"]
         self.assertEqual(st, 409, rep)
         self.assertIn("stopped", rep["error"])

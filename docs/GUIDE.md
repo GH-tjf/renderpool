@@ -256,6 +256,14 @@ Every picture answer carries `X-RenderPool-Backend` (the box), `X-RenderPool-Mod
 
 ## Behavior worth knowing
 
+- **Box status**: `ctl status`, `GET /renderpool/api/boxes` (`status`, `status_label`, `down_since`, `off`,
+  `retired`, `last_jobs`) and the Pools tab show one of: `up`; `DOWN` - ONLY for a box in at least one pool whose
+  probe fails; `OFF (<reason>, <who> <date>)` for a box in no pool on purpose (`OFF (no reason recorded)` when
+  nobody gave one); `RETIRED (<reason>)`. Take a box out with a reason: `ctl pool BOX image off --reason "..." --by alex`.
+  `ctl retire BOX --reason "..."` takes it out of every pool and every capacity count and refuses to put it back
+  (pool verb, Engines form) until `ctl unretire BOX`. Reasons are kept in the database (settings `box_status`,
+  beside the box records) and survive a restart; every change is a line in `state/pool-changes.log`.
+
 - `GET /` answers 200 whenever RenderPool is up, whatever the boxes are doing (callers read 200 as "up").
   "No box can run this" is a 422 on the POST, never a down root.
 - Prompts of API jobs are never returned by the API or shown on the page (only the label). Page
@@ -349,8 +357,9 @@ renderpool.py ctl [--url URL | --config FILE] [--json] VERB
   front N | up N | down N | move N POS
   cancel N | cancel --group G      (N may be running: its box stops drawing it)
   pin N [BOX]                        (no BOX = unpin)
-  pool BOX image|video on|off
-  backend BOX on|off                 (same as: pool BOX image on|off)
+  pool BOX image|video on|off [--reason TEXT] [--by WHO]
+  backend BOX on|off [--reason TEXT] [--by WHO]   (same as: pool BOX image on|off)
+  retire BOX --reason TEXT [--by WHO]  |  unretire BOX [--by WHO]
   group G
   refresh-models
 ```
@@ -359,12 +368,14 @@ The page and the CLI use one JSON API: `GET /renderpool/api/state`, `GET /render
 `POST /renderpool/api/<verb>` with a JSON body (`Content-Type: application/json`). `clear-history` takes
 `{"scope": "all"|"mine"|"others"}` (default `all`). Box verbs: `box-add`, `box-edit` (a whole record; a missing
 `machine` keeps the stored one), `box-remove {name}`, `box-order {names}` (every box once),
-`box-rename {name, new_name}` (idle boxes only; queued pins and group affinity follow), `pool {box, kind, on}`.
+`box-rename {name, new_name}` (idle boxes only; queued pins and group affinity follow),
+`pool {box, kind, on, reason?, by?}`, `retire {box, reason, by?}`, `unretire {box, by?}`.
 
 ## Tests
 
 ```sh
 python3 test_boxes.py
+python3 test_box_health.py                     # OFF / RETIRED / DOWN labels
 python3 test_engine_contract.py
 python3 test_engine_comfyui.py                 # needs ffmpeg; skipped without it
 python3 test_mlxserve.py

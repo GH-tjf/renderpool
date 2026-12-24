@@ -7,6 +7,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Box status: a box in no pool shows `OFF` with its reason, who and date, or `RETIRED`; `DOWN` is kept for a box in
+  a pool whose probe fails. `ctl pool ... --reason --by`, `ctl retire`, `ctl unretire`; `down_since` and `last_jobs`
+  on `GET /renderpool/api/boxes`.
+- `comfyui`: picture edits take a mask (`mask`, `inpainting_mask_invert`) and read `strength` when
+  `denoising_strength` is absent.
 - Video engines: `comfyui` (MiniMax H3 reference-to-video with sound, GGUF build, on a ComfyUI box) and
   `mlxserve` (video models on an mlx-serve server; base URL `mlxserve_url`, optional `mlxserve_lock`).
   Both take jobs on `POST /v1/video/generations`; an engine declares its endpoints with `ENDPOINTS`, so
@@ -55,6 +60,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - A clip model sent to a picture endpoint (or a picture model sent to the video endpoint) of an engine that
   cannot draw it is refused with a 422 naming the right endpoint (`KIND_ENDPOINTS`).
 - A request pinned to a box known to be offline is refused at once (503) instead of waiting in the queue.
+
+### Fixed
+
+- RenderPool starts when a listen address does not exist yet (for example a VPN address right after a reboot): it
+  serves on the others and adds the missing one when it appears. Before, it exited.
+- `comfyui`: an edit at denoise 1 keeps the starting picture as a reference; a missing or failed output is reported
+  as an error.
+- `clear-history` also deletes the kept reply files of the rows it removes.
+- `mlxserve`: after a job, one model that fails to reload no longer stops the others from reloading.
+- `model_map` refuses `.`, `..` and names that start with `-`.
 
 ## [0.1.0] - 2026-11-08
 
