@@ -24,6 +24,7 @@ import re
 import select
 import shutil
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -2635,11 +2636,19 @@ UNSAVED_RETRY_S = 5   # how often a job's end that could not be saved is tried a
 LISTEN_RETRY_S = 10   # how often a listen address missing at start is tried again
 
 
+class _Server(ThreadingHTTPServer):
+    def server_bind(self):
+        """HTTPServer's own version also looks up this computer's full name, which nothing here uses. Where name
+        lookups are slow, that held up the start by many seconds."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def _server_class(ip):
     if ":" not in ip:
-        return ThreadingHTTPServer
+        return _Server
 
-    class V6(ThreadingHTTPServer):
+    class V6(_Server):
         address_family = socket.AF_INET6
     return V6
 

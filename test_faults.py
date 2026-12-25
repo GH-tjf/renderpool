@@ -415,6 +415,20 @@ class TestKilled(Base):
         self.assertEqual(sorted(f.prompts()), ["keyed%d" % i for i in range(5)] + ["run"])
 
 
+class TestStartWithoutNameLookup(unittest.TestCase):
+    """Listening never waits for a lookup of this computer's own name, which can take many seconds."""
+
+    def test_no_lookup(self):
+        def lookup(*a):
+            raise AssertionError("looked up this computer's name")
+        real, socket.getfqdn = socket.getfqdn, lookup
+        try:
+            for ip in ("127.0.0.1", "::1"):
+                renderpool._server_class(ip)((ip, 0), renderpool.Handler).server_close()
+        finally:
+            socket.getfqdn = real
+
+
 class TestSilentBox(Base):
     """R4: the box keeps the connection open and says nothing until long after the time limit."""
 

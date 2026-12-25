@@ -65,6 +65,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Start: RenderPool no longer waits for a lookup of the computer's own full name before it listens. Where name
+  lookups are slow, that delayed the start by many seconds.
 - RenderPool starts when a listen address does not exist yet (for example a VPN address right after a reboot): it
   serves on the others and adds the missing one when it appears. Before, it exited.
 - `comfyui`: an edit at denoise 1 keeps the starting picture as a reference; a missing or failed output is reported
