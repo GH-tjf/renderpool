@@ -34,6 +34,7 @@ import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -318,6 +319,36 @@ def jdump(obj):
     return json.dumps(obj, separators=(",", ":"))
 
 
+FAULT_LOG_MAX = 131072      # bytes; at this size faults.log becomes faults.log.1 (one older copy is kept)
+FAULT_REPEAT_S = 60         # the same fault again within this time adds no line
+# connect() failing with one of these means THIS machine is out of ports, files or memory; it says nothing about the box
+LOCAL_ERRNOS = (errno.EADDRNOTAVAIL, errno.EMFILE, errno.ENFILE, errno.ENOBUFS)
+
+
+def fault_cause(e):
+    """An exception as text that is safe to keep: its type, error code and code line. Never its message, which can quote
+    a prompt or a reply (SQLite's own messages are fixed texts)."""
+    out = type(e).__name__
+    if isinstance(e, sqlite3.Error):
+        out += " (%s)" % str(e)[:100]
+    elif isinstance(e, OSError) and e.errno:
+        out += " (%s)" % errno.errorcode.get(e.errno, e.errno)
+    tb = traceback.extract_tb(e.__traceback__)
+    return out + (" at %s:%d" % (os.path.basename(tb[-1].filename), tb[-1].lineno) if tb else "")
+
+
+def write_fault(db_path, where, cause):
+    """One line (when, where, cause) in faults.log beside the database. Never raises."""
+    path = os.path.join(os.path.dirname(db_path) or ".", "faults.log")
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) >= FAULT_LOG_MAX:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), where, cause))
+    except OSError:
+        pass
+
+
 ENGINE_NAMES = tuple(sorted(ENGINES))
 
 
@@ -477,8 +508,13 @@ def parse_range(header, size):
     return start, end
 
 
+LONG_AGO = float("-inf")   # a check time that is always due
+
+
 class Box(object):
-    """One machine running one engine. It runs one job at a time, whatever the pool."""
+    """One machine running one engine. It runs one job at a time, whatever the pool.
+
+    Its times are time.monotonic() (a clock change must not pause its checks), except down_since, which is shown."""
 
     def __init__(self, rec, engine):
         self.rec = rec
@@ -489,15 +525,16 @@ class Box(object):
         self.current_started = None
         self.current_expect = 0.0
         self.models = None         # set of .ckpt names, or None = unknown (accepts any model)
-        self.models_checked = 0.0
+        self.models_checked = LONG_AGO
         self.models_error = ""
         self.last_error = ""
         self.relaunching = False
         self.relaunched = False
         self.tunnel = None
-        self.tunnel_started = 0.0
+        self.tunnel_started = LONG_AGO
         self.on_ac = None          # laptops: True / False, re-read every power_interval_s; unreadable = False
-        self.power_checked = 0.0
+        self.power_checked = LONG_AGO
+        self.checking = False      # its checks are running now, in their own thread
         self.needs_you = False
         self.api_down_since = None  # when the API was first seen down while the app was running
         self.down_since = None      # when a probe first failed in this outage; None = up or not probed yet
@@ -609,6 +646,9 @@ class Broker(object):
         self.dropped = set()      # running items whose last caller disconnected
         self.halting = set()      # running items a person stopped; their box was told to stop drawing
         self.group_backend = {}   # group -> backend name it last ran on (affinity)
+        self.unsaved = []         # (sql, args) of a job's end that the database would not take yet, oldest first
+        self.unsaved_replies = {} # item id -> its reply, for a resend with the same key until those are saved
+        self.fault_seen = {}      # (where, cause) -> when it was last written to faults.log
         self.threads = []
         self.httpd = None
         self.httpds = []
@@ -863,6 +903,7 @@ class Broker(object):
 
     def stop(self):
         with self.wake:
+            self._save_unsaved()
             self.stopping = True
             self.stop_event.set()
             self.wake.notify_all()
@@ -901,7 +942,7 @@ class Broker(object):
         return at
 
     def enqueue(self, endpoint, body_bytes, source="api", group="", label="", pin="", has_caller=True, key="",
-                seat="", priority=0):
+                seat="", priority=0, keep_s=None):
         """-> (item id, None) or (None, (http status, error text))."""
         try:
             body = json.loads(body_bytes.decode("utf-8"))
@@ -967,12 +1008,12 @@ class Broker(object):
             pos = self._insert_position(priority)
             cur = self.db.execute(
                 "INSERT INTO items(created, source, grp, label, priority, endpoint, model, width, height, steps, "
-                "body, params, state, position, pin, has_caller, dkey, seat) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
+                "body, params, state, position, pin, has_caller, dkey, seat, keep_s) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)",
                 (time.time(), source or "api", group or "", (label or "")[:120], str(priority) if priority else None,
                  endpoint, model, as_int(body.get("width")), as_int(body.get("height")),
                  as_int(body.get("steps")), body_bytes.decode("utf-8"), jdump(params), pos, pin or "",
-                 1 if has_caller else 0, key or None, seat or None))
+                 1 if has_caller else 0, key or None, seat or None, keep_s))
             item_id = cur.lastrowid  # joins after every queued item of the same or higher priority
             if has_caller:
                 self.events[item_id] = threading.Event()
@@ -991,6 +1032,8 @@ class Broker(object):
                                       "ORDER BY id DESC LIMIT 1", (key,)).fetchone()
                 if row and row["id"] in self.events:
                     return "wait", self._register_waiter(row["id"])
+                if row and row["id"] in self.unsaved_replies:
+                    return "reply", self.unsaved_replies[row["id"]]
                 row = self.db.execute(
                     "SELECT * FROM items WHERE dkey=? AND resp_body IS NOT NULL AND finished>=?-COALESCE(keep_s, ?) "
                     "ORDER BY finished DESC LIMIT 1", (key, time.time(), float(self.cfg["key_replay_s"]))).fetchone()
@@ -1023,10 +1066,10 @@ class Broker(object):
                 item_id, state = row["id"], row["state"]
             else:
                 item_id, err = self.enqueue(endpoint, data, source=source, group=group, label=label,
-                                            pin=pin, has_caller=True, key=key, seat=seat, priority=priority)
+                                            pin=pin, has_caller=True, key=key, seat=seat, priority=priority,
+                                            keep_s=keep)
                 if err:
                     return err[0], "application/json", jdump({"error": err[1]}).encode(), {}
-                self.db.execute("UPDATE items SET keep_s=? WHERE id=?", (keep, item_id))
                 state = "queued"
         url = "/renderpool/api/result/%d" % item_id
         body = {"item": item_id, "state": state, "key": key, "result": url}
@@ -1064,7 +1107,7 @@ class Broker(object):
         """Block until the item finishes, the caller goes away (-> None), or max_wait passes before the item
         STARTED (-> 503 queued reply; the item keeps its place). -> (status, ctype, body, headers) or None.
         The caller was registered as a waiter by api_submit."""
-        t0 = time.time()
+        t0 = time.monotonic()
         while not ev.wait(0.1):
             if self.stopping:
                 with self.lock:
@@ -1082,7 +1125,7 @@ class Broker(object):
                             self.dropped.add(item_id)
                     self.wake.notify_all()
                 return None
-            if max_wait is not None and time.time() - t0 >= max_wait:
+            if max_wait is not None and time.monotonic() - t0 >= max_wait:
                 with self.wake:
                     row = self.db.execute("SELECT state FROM items WHERE id=?", (item_id,)).fetchone()
                     if row and row["state"] == "queued" and not ev.is_set():
@@ -1130,24 +1173,61 @@ class Broker(object):
             return None
 
     def _finish(self, item_id, state, status=None, error="", output=None, ctype="application/json", body=None,
-                headers=None):
+                headers=None, running=False):
+        """End an item and answer its callers. running = a box ran it, so it ends even when that cannot be saved yet."""
         if body is None:
             body = jdump({"error": error or state}).encode()
         row = self.db.execute("SELECT dkey FROM items WHERE id=?", (item_id,)).fetchone()
         # replayable for a retry with the same key: pictures, and the caller's own 4xx (a 5xx may be retried)
         keep = bool(row and row["dkey"]) and status is not None and (
             state in ("done", "orphaned") or (state == "failed" and 400 <= status < 500))
-        self.db.execute(
+        write = self._write_end if running else self.db.execute
+        saved = write(
             "UPDATE items SET state=?, finished=?, http_status=?, error=?, output=COALESCE(?, output), body=NULL, "
             "resp_status=?, resp_ctype=?, resp_body=? WHERE id=?",
             (state, time.time(), status, error, output, status if keep else None, ctype if keep else None,
              self._store_reply(item_id, body) if keep else None, item_id))
+        if keep and not saved:
+            self.unsaved_replies[item_id] = (status, ctype, body, headers or {})
+        self._answer(item_id, (status or 500, ctype, body, headers or {}))
+
+    def _answer(self, item_id, res):
+        """Hand res to whoever waits for the item. Called under the lock."""
         ev = self.events.pop(item_id, None)
         if self.waiters.get(item_id, 0) > 0:
-            self.results[item_id] = (status or 500, ctype, body, headers or {})
+            self.results[item_id] = res
         self.dropped.discard(item_id)
         if ev is not None:
             ev.set()
+
+    def _write_end(self, sql, args):
+        """A write at the end of a job. The box is free and the caller is answered even when the database cannot take
+        it (disk full, locked): it is then kept, and the monitor tries again. -> True when it was written."""
+        if not self.unsaved:
+            try:
+                self.db.execute(sql, args)
+                return True
+            except sqlite3.Error as e:
+                self.fault("database write at the end of a job (kept, will be tried again)", e)
+        self.unsaved.append((sql, args))
+        return False
+
+    def _save_unsaved(self):
+        """Try the kept writes again, up to the first that fails; that one goes last, so it cannot block the rest."""
+        with self.wake:
+            if not self.unsaved or self.stopping:
+                return
+            while self.unsaved:
+                try:
+                    self.db.execute(*self.unsaved[0])
+                except sqlite3.Error as e:
+                    self.unsaved.append(self.unsaved.pop(0))
+                    self.fault("database write at the end of a job (kept, will be tried again)", e)
+                    return
+                self.unsaved.pop(0)
+            self.unsaved_replies.clear()
+            self.fault("database write at the end of a job", "all kept writes are saved")
+            self.wake.notify_all()
 
     # -- routing ----------------------------------------------------------------------------------
     @staticmethod
@@ -1278,7 +1358,7 @@ class Broker(object):
     def _remaining(self, b):
         if b.current_started is None:
             return 0.0
-        return max(0.0, b.current_expect - (time.time() - b.current_started))
+        return max(0.0, b.current_expect - (time.monotonic() - b.current_started))
 
     def _assign(self, item, b, model, expect=0.0):
         data = item["body"].encode("utf-8")
@@ -1294,12 +1374,11 @@ class Broker(object):
                 d.pop(k, None)
             d.update(fixed)         # params this model always runs at (e.g. klein's guidance 1.0)
             data = json.dumps(d).encode("utf-8")
-        now = time.time()
         self.db.execute(
             "UPDATE items SET state='running', backend=?, run_model=?, started=?, attempts=attempts+1 WHERE id=?",
-            (b.name, model or "", now, item["id"]))
+            (b.name, model or "", time.time(), item["id"]))
         b.current = item["id"]
-        b.current_started = now
+        b.current_started = time.monotonic()
         b.current_expect = float(expect)
         if item["grp"]:
             self.group_backend[item["grp"]] = b.name
@@ -1314,7 +1393,12 @@ class Broker(object):
         timeout = float(self.cfg["run_timeout_s"][self.kind_of(item["model"]) or "image"])
         t = threading.Thread(target=self._run, args=(item["id"], b, endpoint, data,
                                                      model or "", item["width"], item["height"], timeout), daemon=True)
-        t.start()
+        try:
+            t.start()
+        except RuntimeError as e:   # no thread to be had: nothing was sent, so the job keeps its place and its attempts
+            self.fault("starting item %d on box %s" % (item["id"], b.name), e)
+            b.current = b.current_started = None
+            self._requeue(item["id"], "requeued: RenderPool could not start it", 1)
 
     def _dispatcher(self):
         with self.wake:
@@ -1322,21 +1406,50 @@ class Broker(object):
                 try:
                     self._dispatch_once()
                 except Exception as e:  # noqa: BLE001 - the dispatcher must survive anything
-                    self.log("dispatch error: %r" % e)
+                    self.fault("dispatcher", e)
                 self.wake.wait(1.0)
 
     # -- running ----------------------------------------------------------------------------------
-    def _run(self, item_id, b, endpoint, data, model, w, h, timeout):
-        t0 = time.time()
+    def _requeue(self, item_id, why, refund=0):
+        """Put a running item back in the queue at its place; refund = attempts to give back."""
+        self._write_end("UPDATE items SET state='queued', backend=NULL, run_model=NULL, started=NULL, "
+                        "error=?, attempts=attempts-? WHERE id=?", (why, refund, item_id))
+
+    def _run(self, item_id, b, *args):
+        """_run_job, and whatever goes wrong in it still ends the job once, frees the box and answers the caller."""
+        try:
+            self._run_job(item_id, b, *args)
+        except BaseException as e:  # noqa: BLE001 - this thread has nobody else to tell
+            with self.wake:
+                if b.current == item_id:
+                    b.current = b.current_started = None
+                self.halting.discard(item_id)
+                if self.stopping:
+                    return
+                self.fault("item %d on box %s" % (item_id, b.name), e)
+                error = "RenderPool: unexpected error (%s) on box %s" % (type(e).__name__, b.name)
+                self._write_end("UPDATE items SET state='failed', finished=?, http_status=500, error=?, body=NULL "
+                                "WHERE id=? AND state='running'", (time.time(), error, item_id))
+                self._answer(item_id, (500, "application/json", jdump({"error": error}).encode(), {}))
+                self.wake.notify_all()
+
+    def _run_job(self, item_id, b, endpoint, data, model, w, h, timeout):
+        t0 = time.monotonic()
         status, ctype, body, down_reason, says_down = None, "application/json", b"", "", False
         try:
             status, ctype, body = b.engine.run(endpoint, data, timeout)
         except EngineTimeout:
             status, body = 504, jdump({"error": "RenderPool: box %s timed out" % b.name}).encode()
+            self.fault("item %d on box %s" % (item_id, b.name), "time limit passed")
         except EngineDown as e:
             down_reason = str(e) or "down"
             says_down = isinstance(e, BoxSaysDown)
-        secs = time.time() - t0
+        except BaseException as e:  # noqa: BLE001 - a fault in the engine's code fails this job, never the box
+            self.fault("item %d on box %s" % (item_id, b.name), e)
+            status, body = 500, jdump({"error": "RenderPool: unexpected error (%s) on box %s" % (
+                type(e).__name__, b.name)}).encode()
+        secs = time.monotonic() - t0
+        no_ports = down_reason and not says_down and self._no_ports()
         prompt_test = bool(self.cfg.get("prompt_test")) and (self.cfg["prompt_test"].get("run_model") == model) \
             and (self.cfg["prompt_test"].get("box") == b.name)
         if status == 200 and prompt_test and w and h:
@@ -1361,7 +1474,7 @@ class Broker(object):
                 # a person stopped it: whatever the box answered (409, an error, a dropped stream), the job is
                 # canceled - never requeued, never counted as a run, and the box is not marked down
                 self.halting.discard(item_id)
-                self._finish(item_id, "canceled", status=409,
+                self._finish(item_id, "canceled", status=409, running=True,
                              error="stopped in RenderPool while %s was drawing it (after %.0f s)" % (b.name, secs))
                 self.wake.notify_all()
                 return
@@ -1373,27 +1486,30 @@ class Broker(object):
                 b.last_error = down_reason
                 # a box that SAID it is down sits out one retry period (its quick probe may pass while the
                 # app is still wedged); a box that went silent is probed again at once
-                b.next_probe = time.time() + float(self.cfg["down_retry_s"]) if says_down else 0.0
+                b.next_probe = time.monotonic() + float(self.cfg["down_retry_s"]) if says_down else 0.0
+                self.fault("item %d on box %s" % (item_id, b.name), "this machine has no free port or file" if no_ports else
+                           "the box says it is down" if says_down else "the box went down")
                 if gone:
-                    self._finish(item_id, "abandoned", error="backend down; caller gone")
+                    self._finish(item_id, "abandoned", error="backend down; caller gone", running=True)
+                elif no_ports:   # not the box's fault: no attempt is used up
+                    self._requeue(item_id, "requeued: no free port on the RenderPool machine", 1)
                 elif row["attempts"] >= int(self.cfg["max_attempts"]):
-                    self._finish(item_id, "failed", status=502,
+                    self._finish(item_id, "failed", status=502, running=True,
                                  error="renderpool: backend %s down after %d attempts (%s)" % (b.name, row["attempts"], down_reason))
                 else:
-                    self.db.execute("UPDATE items SET state='queued', backend=NULL, run_model=NULL, started=NULL, "
-                                    "error=? WHERE id=?", ("requeued: %s down" % b.name, item_id))
+                    self._requeue(item_id, "requeued: %s down" % b.name)
             else:
                 if status == 200:
-                    self.db.execute("INSERT INTO runs(backend, model, width, height, seconds, finished) "
+                    self._write_end("INSERT INTO runs(backend, model, width, height, seconds, finished) "
                                     "VALUES(?,?,?,?,?,?)", (b.name, model, w, h, secs, time.time()))
                 state = "done" if status == 200 else "failed"
                 err = "" if status == 200 else body[:300].decode("utf-8", "replace")
                 if gone:
                     state = "orphaned"
                 if saved[1] or saved[2]:
-                    self.db.execute("UPDATE items SET thumb=?, frames=? WHERE id=?", (saved[1], saved[2], item_id))
+                    self._write_end("UPDATE items SET thumb=?, frames=? WHERE id=?", (saved[1], saved[2], item_id))
                 self._finish(item_id, state, status=status, error=err, output=saved[0],
-                             ctype=ctype, body=body, headers=headers)
+                             ctype=ctype, body=body, headers=headers, running=True)
             self.wake.notify_all()
 
     def _save_images(self, item_id, body):
@@ -1630,11 +1746,25 @@ class Broker(object):
                 self.log("autoclear: deleted %d finished job(s) older than %g days" % (n, days))
 
     # -- backend health / inventory / tunnels -----------------------------------------------------
+    def _no_ports(self):
+        """True when this machine cannot open a connection even to RenderPool itself (no free port, file or buffer)."""
+        if not self.threads:   # still starting: nothing accepts connections yet
+            return False
+        try:
+            socket.create_connection(self.httpd.server_address[:2], timeout=2).close()
+        except OSError as e:
+            return e.errno in LOCAL_ERRNOS
+        return False
+
     def probe(self, b):
         """GET / through the engine. When the API is not answering and the box's app can be checked:
         app closed -> relaunch it (once per outage); app running but the API stays down for relaunch_wait_s
         -> "needs you" (its API Server was switched off; only a person can turn it on) and notify once."""
         ok = b.engine.is_up(float(self.cfg["probe_timeout_s"]))
+        if not ok and self._no_ports():   # says nothing about the box: leave it as it is and look again soon
+            self.fault("checking box %s" % b.name, "this machine has no free port or file")
+            b.next_probe = time.monotonic() + min(1.0, float(self.cfg["probe_interval_s"]))
+            return False
         running = None
         cmds = self.box_commands(b)
         if not ok and cmds["app_running"]:
@@ -1642,10 +1772,12 @@ class Broker(object):
             running = True if rc == 0 else (False if rc == 1 else None)   # pgrep: 0 found, 1 none; else unknown
         notify = False
         with self.wake:
-            now = time.time()
+            now = time.monotonic()
             if ok:
                 if not b.up:
                     self.log("box %s up" % b.name)
+                if b.down_since is not None:
+                    self.fault("box %s" % b.name, "answering again")
                 if b.needs_you:
                     self.log("box %s no longer needs you" % b.name)
                 b.up = True
@@ -1658,7 +1790,8 @@ class Broker(object):
                 return True
             b.up = False
             if b.down_since is None:
-                b.down_since = now
+                b.down_since = time.time()
+                self.fault("box %s" % b.name, "not answering")
             b.next_probe = now + float(self.cfg["down_retry_s"])
             if running is True:
                 if b.api_down_since is None:
@@ -1670,9 +1803,9 @@ class Broker(object):
             else:
                 b.api_down_since = None
                 if running is False and cmds["relaunch"] and not b.relaunched:
-                    b.relaunched = True
-                    b.relaunching = True
                     threading.Thread(target=self._relaunch, args=(b,), daemon=True).start()
+                    b.relaunched = True      # after start(), which can fail; _relaunch needs this lock to clear it
+                    b.relaunching = True
         if notify:
             self._notify("RenderPool: %s needs you - turn on API Server in Draw Things" % b.name)
         return False
@@ -1696,9 +1829,9 @@ class Broker(object):
         rc, _ = self.box_cmd(b.name, "relaunch", self.box_commands(b)["relaunch"], 60)
         if rc != 0:
             b.last_error = "relaunch failed (exit %d)" % rc
-        deadline = time.time() + float(self.cfg["relaunch_wait_s"])
+        deadline = time.monotonic() + float(self.cfg["relaunch_wait_s"])
         ok = False
-        while time.time() < deadline and not self.stopping:
+        while time.monotonic() < deadline and not self.stopping:
             if b.engine.is_up(float(self.cfg["probe_timeout_s"])):
                 ok = True
                 break
@@ -1710,7 +1843,7 @@ class Broker(object):
                 b.down_since = None
             elif b.down_since is None:
                 b.down_since = time.time()
-            b.next_probe = time.time() + float(self.cfg["probe_interval_s"] if ok else self.cfg["down_retry_s"])
+            b.next_probe = time.monotonic() + float(self.cfg["probe_interval_s"] if ok else self.cfg["down_retry_s"])
             self.wake.notify_all()
 
     def refresh_models(self, b):
@@ -1724,7 +1857,7 @@ class Broker(object):
                 b.models = models
                 b.models_error = ""
                 self.clear_licensed(models)
-            b.models_checked = time.time()
+            b.models_checked = time.monotonic()
             self.wake.notify_all()
 
     def check_power(self, b):
@@ -1738,7 +1871,7 @@ class Broker(object):
             if on_ac != b.on_ac:
                 self.log("box %s %s" % (b.name, "on AC" if on_ac else "on battery or unreadable"))
             b.on_ac = on_ac
-            b.power_checked = time.time()
+            b.power_checked = time.monotonic()
             self.wake.notify_all()
 
     def _tunnel_check(self, b):
@@ -1754,8 +1887,8 @@ class Broker(object):
             if not b.enabled and b.current is None:
                 self._stop_tunnel(b)
                 return
-            if (b.tunnel is None or b.tunnel.poll() is not None) and time.time() - b.tunnel_started > 10:
-                b.tunnel_started = time.time()
+            if (b.tunnel is None or b.tunnel.poll() is not None) and time.monotonic() - b.tunnel_started > 10:
+                b.tunnel_started = time.monotonic()
                 try:
                     b.tunnel = self.spawn(cmd)
                 except OSError as e:
@@ -1787,40 +1920,76 @@ class Broker(object):
             except OSError:
                 pass
 
+    def _follow_clock(self, wall_at_0):
+        """The wall clock moved against the monotonic one: move every kept reply's time limit with it, so a reply is
+        kept as long as it should be. -> the wall time at monotonic 0, now."""
+        now = time.time() - time.monotonic()
+        if abs(now - wall_at_0) < 60:
+            return wall_at_0
+        self.fault("clock", "moved by %d s" % (now - wall_at_0))
+        with self.lock:
+            if not self.stopping:
+                self.db.execute("UPDATE items SET keep_s=COALESCE(keep_s, ?)+? WHERE resp_body IS NOT NULL",
+                                (float(self.cfg["key_replay_s"]), now - wall_at_0))
+        return now
+
     def _monitor(self):
-        last_purge = 0.0
-        last_clear = time.time()      # start() ran the first autoclear
+        last_purge = last_save = LONG_AGO
+        last_clear = time.monotonic()      # start() ran the first autoclear
+        wall_at_0 = time.time() - time.monotonic()
         while not self.stop_event.is_set():
-            now = time.time()
+            now = time.monotonic()
+            try:
+                wall_at_0 = self._follow_clock(wall_at_0)
+                if self.unsaved and now - last_save >= UNSAVED_RETRY_S:
+                    self._save_unsaved()
+                    last_save = time.monotonic()
+            except Exception as e:  # noqa: BLE001
+                self.fault("monitor", e)
             if now - last_clear >= 3600:
                 last_clear = now
                 try:
                     self.autoclear()
                 except Exception as e:  # noqa: BLE001
-                    self.log("autoclear error: %r" % e)
+                    self.fault("autoclear", e)
             if now - last_purge >= 30:
                 last_purge = now
                 try:
                     self.purge_replies()
                 except Exception as e:  # noqa: BLE001
-                    self.log("purge error: %r" % e)
+                    self.fault("purge", e)
             for b in list(self.boxes):
                 if self.stopping:
                     return
                 try:
                     self._tunnel_check(b)
-                    if b.rec["laptop"] and b.enabled and now - b.power_checked >= float(self.cfg["power_interval_s"]):
-                        self.check_power(b)   # also while busy: a box on battery finishes, then gets nothing new
-                    # a failed model check (e.g. at start, before the box's tunnel is up) retries on the probe
-                    # interval instead of waiting a whole inventory_refresh_s with the box's list unknown
-                    every = float(self.cfg["inventory_refresh_s"] if not b.models_error else self.cfg["probe_interval_s"])
-                    if now - b.models_checked >= every:
-                        self.refresh_models(b)
-                    if b.enabled and b.current is None and not b.relaunching and now >= b.next_probe:
-                        self.probe(b)
+                    if not b.checking and any(self._due(b, now)):
+                        b.checking = True   # in its own thread: a box whose ssh hangs must not hold up the others
+                        threading.Thread(target=self._check_box, args=(b,), daemon=True).start()
                 except Exception as e:  # noqa: BLE001
-                    self.log("monitor error on %s: %r" % (b.name, e))
+                    b.checking = False
+                    self.fault("monitor, box %s" % b.name, e)
             self.stop_event.wait(0.1)
+
+    def _due(self, b, now):
+        """-> which of a box's checks are due: (power, model list, probe)."""
+        # a failed model check (e.g. at start, before the box's tunnel is up) retries on the probe
+        # interval instead of waiting a whole inventory_refresh_s with the box's list unknown
+        every = float(self.cfg["inventory_refresh_s"] if not b.models_error else self.cfg["probe_interval_s"])
+        return (b.rec["laptop"] and b.enabled and now - b.power_checked >= float(self.cfg["power_interval_s"]),
+                now - b.models_checked >= every,
+                b.enabled and b.current is None and not b.relaunching and now >= b.next_probe)
+
+    def _check_box(self, b):
+        """Run the checks of one box that are due, one after the other."""
+        try:
+            for i, check in enumerate((self.check_power, self.refresh_models, self.probe)):
+                if not self.stopping and self._due(b, time.monotonic())[i]:
+                    check(b)   # power also while busy: a box on battery finishes, then gets nothing new
+        except Exception as e:  # noqa: BLE001
+            self.fault("checking box %s" % b.name, e)
+        finally:
+            b.checking = False
 
     # -- controls ---------------------------------------------------------------------------------
     def pool_log(self, box, kind, on, who, note=""):
@@ -2098,7 +2267,7 @@ class Broker(object):
                     b.up = False
                     b.down_since = None
                     b.on_ac = None
-                    b.power_checked = 0.0
+                    b.power_checked = LONG_AGO
             return 200, {"ok": True, "box": b.name, "pools": dict(b.rec["pools"]), "status": self.box_status_of(b)[1]}
         if verb in ("retire", "unretire"):
             return self._retire(verb, a)
@@ -2127,7 +2296,7 @@ class Broker(object):
             return 200, {"ok": True, "removed": b.name}
         if verb == "refresh-models":
             for b in self.boxes:
-                b.models_checked = 0.0
+                b.models_checked = LONG_AGO
             return 200, {"ok": True}
         if verb == "submit":
             return self._submit(a)
@@ -2247,7 +2416,7 @@ class Broker(object):
             transport = ("where", "ssh_host", "ssh_key", "remote_port", "local_port", "api_port", "engine", "app", "os")
             if any(b.rec.get(k) != rec.get(k) for k in transport):
                 self._stop_tunnel(b)        # restarted by the monitor with the new fields, at once
-                b.tunnel_started = 0.0
+                b.tunnel_started = LONG_AGO
                 b.up = False
             b.rec = rec
             b.engine = self._make_engine(rec)
@@ -2255,7 +2424,7 @@ class Broker(object):
         for k in boxlib.KINDS:
             if bool(old_pools.get(k)) != bool(rec["pools"].get(k)):
                 self.pool_log(rec["name"], k, bool(rec["pools"].get(k)), getattr(self, "_who", ""), verb)
-        b.models_checked = 0.0
+        b.models_checked = LONG_AGO
         b.next_probe = 0.0
         b.relaunched = False
         self._save_boxes()
@@ -2376,7 +2545,7 @@ class Broker(object):
 
     def state(self):
         with self.lock:
-            now = time.time()
+            now, mono = time.time(), time.monotonic()
             pg = set(self.get_setting("paused_groups", []))
             q = self.db.execute("SELECT * FROM items WHERE state='queued' ORDER BY position, id").fetchall()
             run = self.db.execute("SELECT * FROM items WHERE state='running' ORDER BY started").fetchall()
@@ -2396,7 +2565,7 @@ class Broker(object):
                     "status": self.box_status_of(b)[0], "status_label": self.box_status_of(b)[1],
                     "down_since": b.down_since,
                     "busy": b.current is not None, "current": b.current,
-                    "elapsed": round(now - b.current_started, 1) if b.current_started else None,
+                    "elapsed": round(mono - b.current_started, 1) if b.current_started else None,
                     "models": sorted(b.models) if b.models is not None else None,
                     "models_error": b.models_error, "last_error": b.last_error, "speed_rank": b.speed_rank,
                 })
@@ -2445,9 +2614,24 @@ class Broker(object):
         if self.cfg.get("verbose"):
             sys.stderr.write("renderpool %s %s\n" % (time.strftime("%H:%M:%S"), msg))
 
+    def fault(self, where, cause):
+        """Keep one line about a fault in faults.log (beside the database). cause = an exception, or our own words:
+        never a caller's or a box's text."""
+        cause = fault_cause(cause) if isinstance(cause, BaseException) else cause
+        self.log("fault: %s: %s" % (where, cause))
+        with self.lock:
+            now = time.monotonic()
+            if now - self.fault_seen.get((where, cause), LONG_AGO) < FAULT_REPEAT_S:
+                return
+            if len(self.fault_seen) >= 200:
+                self.fault_seen.clear()
+            self.fault_seen[(where, cause)] = now
+            write_fault(self.cfg["db_path"], where, cause)
+
 
 # ---------------------------------------------------------------------------------------------- HTTP
 
+UNSAVED_RETRY_S = 5   # how often a job's end that could not be saved is tried again
 LISTEN_RETRY_S = 10   # how often a listen address missing at start is tried again
 
 
@@ -2646,6 +2830,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(int(n))
 
     def do_POST(self):
+        try:
+            return self._post()
+        except sqlite3.Error as e:   # nothing was sent yet: say so, never just cut the connection
+            self.server.broker.fault("request", e)
+            return self._send(503, {"error": "RenderPool: its database cannot be used right now; try again"},
+                              headers={"Retry-After": str(int(self.server.broker.cfg["retry_after_s"]))})
+
+    def _post(self):
         broker = self.server.broker
         path = urllib.parse.urlparse(self.path).path
         if not self._host_ok():
@@ -2905,7 +3097,12 @@ def serve_main(argv):
     if a.verbose:
         ov["verbose"] = True
     cfg = load_config(a.config, ov)
-    broker = Broker(cfg).start()
+    try:
+        broker = Broker(cfg).start()
+    except sqlite3.Error as e:   # damaged, locked or full: left as it is for a person to look at
+        write_fault(cfg["db_path"], "start", fault_cause(e))
+        sys.stderr.write("renderpool: cannot use its database %s: %s\n" % (cfg["db_path"], e))
+        return 1
     sys.stderr.write("renderpool %s listening on %s port %d  (page: /renderpool/)\n" % (VERSION, ", ".join(h.server_address[0] for h in broker.httpds), broker.port))
     try:
         while True:

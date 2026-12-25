@@ -27,6 +27,7 @@ A1111's shape ({"images": [base64 png]}) so RenderPool treats them like a Draw T
 starting picture (denoising_strength); init_images[1:] then moodboard_images become ReferenceLatent references.
 """
 import base64
+import http.client
 import json
 import os
 import re
@@ -87,6 +88,7 @@ IMAGE_SAMPLER = "euler"
 FPS = 24
 AUDIO_RATE = 44100
 POLL_S = 2.0
+POLL_TRIES = 3       # so many polls in a row must fail, or miss the job, before it counts
 FFMPEG_PATHS = ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg")
 # limits of MiniMaxH3ReferenceToVideo (ref_images autogrow max 9, ref_audios max 3) and the tail lengths
 # MiniMaxH3MotionContext offers (whole latent steps; 22 = "nearly seamless"), read from the node
@@ -850,20 +852,40 @@ class ComfyUIEngine(object):
             self.last_error = ("%s: %s" % (type(e).__name__, e))[:200]
             return None
 
+    def _knows(self, pid):
+        """-> False when this ComfyUI has the job neither running nor waiting; True when it has, or cannot say."""
+        try:
+            q = json.loads(self._get("/queue", 30).decode("utf-8"))
+            return any(pid in j for j in q["queue_running"] + q["queue_pending"])
+        except Exception:  # noqa: BLE001
+            return True
+
     def _wait(self, pid, deadline, timeout):
-        """-> the finished /history entry, or raises EngineTimeout (after /interrupt)."""
+        """-> the finished /history entry, or raises EngineTimeout (after /interrupt), or EngineDown when ComfyUI no
+        longer has the job (it restarted). One or two failed polls in a row are waited out: the job is still drawing."""
+        failed = lost = 0
         while True:
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 try:
                     self._post_json("/interrupt", {}, 10)
                 except Exception:  # noqa: BLE001
                     pass
                 raise EngineTimeout("timed out after %ss" % timeout)
             time.sleep(POLL_S)
-            hist = json.loads(self._get("/history/" + pid, 30).decode("utf-8")).get(pid)
+            try:
+                hist = json.loads(self._get("/history/" + pid, 30).decode("utf-8")).get(pid)
+                failed = 0
+            except (OSError, ValueError, http.client.HTTPException):
+                failed += 1
+                if failed >= POLL_TRIES:
+                    raise
+                continue
             st = (hist or {}).get("status") or {}
             if st.get("completed") or st.get("status_str") == "error":
                 return hist
+            lost = lost + 1 if hist is None and not self._knows(pid) else 0
+            if lost >= POLL_TRIES:
+                raise EngineDown("ComfyUI no longer has the job (it restarted)")
 
     @staticmethod
     def _failure(hist, what):
@@ -899,7 +921,7 @@ class ComfyUIEngine(object):
                 return _err(400, "RenderPool: Z-Image Turbo takes no reference pictures (moodboard_images)")
         except (ValueError, KeyError, TypeError) as e:
             return _err(400, "RenderPool: bad picture request: %s" % e)
-        deadline = time.time() + float(timeout)
+        deadline = time.monotonic() + float(timeout)
         tag = uuid.uuid4().hex[:12]
         try:
             def up(b64, n):
@@ -1018,7 +1040,7 @@ class ComfyUIEngine(object):
         except (ValueError, KeyError, TypeError) as e:
             return _err(400, "RenderPool: bad clip request: %s" % e)
         inits = (d.get("init_images") or []) if endpoint == "img2img" else []
-        deadline = time.time() + float(timeout)
+        deadline = time.monotonic() + float(timeout)
         tag = uuid.uuid4().hex[:12]
         try:
             def up(b64, n):
@@ -1058,7 +1080,7 @@ class ComfyUIEngine(object):
             return _err(400, "RenderPool: bad clip request: %s" % e)
         if d.get("ref_audios") or d.get("continue_from") is not None or len(d.get("ref_images") or []) > 1:
             return _err(400, "RenderPool: a Wan clip takes a start and/or end picture only")
-        deadline = time.time() + float(timeout)
+        deadline = time.monotonic() + float(timeout)
         tag = uuid.uuid4().hex[:12]
         try:
             def up(b64, n):
@@ -1140,7 +1162,7 @@ class ComfyUIEngine(object):
             return _err(400, "RenderPool: continue_from already fixes the first frames; drop first_frame")
         if ctx_len not in CONTEXT_LENGTHS:
             return _err(400, "RenderPool: continue_frames must be one of %s" % ", ".join(map(str, CONTEXT_LENGTHS)))
-        deadline = time.time() + float(timeout)
+        deadline = time.monotonic() + float(timeout)
         tag = uuid.uuid4().hex[:12]
         try:
             def put(b64, kind, label, i):

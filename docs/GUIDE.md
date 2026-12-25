@@ -323,7 +323,7 @@ See `config.example.json`. Relative paths are resolved against the config file's
 | `history_keep_days` | `7` | autoclear age for finished jobs (0 = keep). |
 | `thumb_px` | `256` | thumbnail long side. |
 | `backends` | `[]` | box records that seed the state database on the first start only. |
-| `db_path` | `state/renderpool.db` | SQLite queue, history and box settings. |
+| `db_path` | `state/renderpool.db` | SQLite queue, history and box settings. `faults.log` is written beside it. |
 | `outputs_dir` | `outputs` | copies of finished pictures for `keep_copies_for` sources. |
 | `keep_copies_for` | `["me","gui"]` | sources whose pictures are copied (`"*"` = every source). |
 | `keep_forever_for` | `["me","gui"]` | sources whose pictures go in `outputs/mine/` and are never autocleared. |

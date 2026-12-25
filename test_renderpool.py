@@ -1297,14 +1297,14 @@ class TestQueue(Base):
         while b.models is None and time.time() < deadline:
             time.sleep(0.05)
         with br.wake:                       # a check that just failed
-            b.models, b.models_error, b.models_checked = None, "URLError: refused", time.time()
+            b.models, b.models_error, b.models_checked = None, "URLError: refused", time.monotonic()
         deadline = time.time() + 3
         while b.models is None and time.time() < deadline:
             time.sleep(0.05)
         self.assertEqual(sorted(b.models or []), ["m1.ckpt"])
         self.assertEqual(b.models_error, "")
         with br.wake:                       # a check that succeeded is not repeated before inventory_refresh_s
-            b.models, b.models_checked = {"stale.ckpt"}, time.time()
+            b.models, b.models_checked = {"stale.ckpt"}, time.monotonic()
         time.sleep(1.0)
         self.assertEqual(b.models, {"stale.ckpt"})
 

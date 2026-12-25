@@ -52,6 +52,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `dt-grpc-bridge`: `moodboard_weight` (0-2, one number or one per picture); a stream that keeps sending but
   never advances for `DT_BRIDGE_NO_PROGRESS_S` (300 s, 0 = off) is canceled and answered 503 + `X-Box-Down`
   so RenderPool requeues it; a video job gets the video silence window as its no-progress floor for the whole job.
+- `faults.log` beside the database: when, where and why something failed. It never holds a prompt or a reply, and
+  stays under about 256 KB.
 
 ### Changed
 
@@ -70,6 +72,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `clear-history` also deletes the kept reply files of the rows it removes.
 - `mlxserve`: after a job, one model that fails to reload no longer stops the others from reloading.
 - `model_map` refuses `.`, `..` and names that start with `-`.
+- An unexpected error in a job's thread fails that job with a 500 and frees its box. Before, the caller waited and the
+  box stayed busy until a restart.
+- A full or locked database at the end of a job no longer strands the caller: the reply goes out and the write is
+  tried again. A new job gets `503` with `Retry-After` instead of a cut connection.
+- A change of the system clock no longer pauses box checks, ends a ComfyUI job early or drops a kept reply.
+- Each box is checked in its own thread, so one hung ssh command does not hold up the others.
+- `comfyui`: one or two missed polls no longer draw a job again, and a job lost in a ComfyUI restart is queued again.
+- When the RenderPool machine has no free port or file, the box is not marked down and the job keeps its attempts.
 
 ## [0.1.0] - 2026-11-08
 
