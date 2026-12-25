@@ -391,7 +391,7 @@ class TestKilled(Base):
         return p
 
     def test_kill_9(self):
-        f = self.fake(1.0)
+        f = self.fake(30)                                # still running at the kill, however slow this computer is
         port, cfg = T.free_port(), os.path.join(self.tmp, "c.json")
         with open(cfg, "w") as fh:
             json.dump({"port": port, "db_path": "s/r.db", "outputs_dir": "o", "pool_log_path": "s/p.log",
@@ -406,13 +406,14 @@ class TestKilled(Base):
         self.wait_queued(10)
         p.send_signal(signal.SIGKILL)
         p.wait()
+        f.delay = 0.2
         self.serve(cfg, port)
         self.wait_until(lambda: not self.state()["queue"] and not self.state()["running"], 15, "the queue to empty")
         self.assertEqual(self.item("run")["state"], "abandoned")
         for i in range(5):
             self.assertEqual(self.item("keyed%d" % i)["state"], "done")
             self.assertEqual(self.item("sync%d" % i)["state"], "abandoned")
-        self.assertEqual(sorted(f.prompts()), ["keyed%d" % i for i in range(5)] + ["run"])
+        self.assertEqual(sorted(f.prompts()), ["keyed%d" % i for i in range(5)])   # "run" is not sent again
 
 
 class TestStartWithoutNameLookup(unittest.TestCase):
